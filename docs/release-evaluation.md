@@ -122,6 +122,10 @@ number of cases missing an outcome.
 
 ## RoboCasa365
 
+For **Innata-0-WAM-RoboCasa365-OriginalCmd**, follow the
+[original-command evaluation recipe](../examples/robocasa33k/README.md) instead
+of the mixed-shift example below.
+
 Set `WAM_HF` to the local `Innata-0-WAM-RoboCasa365` directory.
 Use the [RoboCasa365 simulator](https://robocasa.ai/) with the frozen
 Target50 scenes, original horizons, detailed commands and environment

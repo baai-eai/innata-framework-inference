@@ -69,6 +69,10 @@ for installation and copyable commands for all four models.
 | `Innata-0-WAM-RoboDojo` | [Weights](https://huggingface.co/BAAI/Innata-0-WAM-RoboDojo/tree/main) | `robodojo` | 16 × Joint14 |
 | `Innata-0-WAM-RoboCasa365` | [Weights](https://huggingface.co/BAAI/Innata-0-WAM-RoboCasa365/tree/main) | `robocasa` | 16 × Control12 |
 
+For the separate [RoboCasa365-OriginalCmd checkpoint](https://huggingface.co/BAAI/Innata-0-WAM-RoboCasa365-OriginalCmd),
+use the [33k EMA evaluation recipe](examples/robocasa33k/README.md). It uses the
+original instruction and shift 5 on every task, including composite tasks.
+
 See the [evaluation guide](docs/release-evaluation.md) and the
 [WorldArena guide](docs/acwm-worldarena.md) for paper benchmarks.
 
