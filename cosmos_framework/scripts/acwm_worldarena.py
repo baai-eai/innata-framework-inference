@@ -34,6 +34,26 @@ def run_episode(row, data, output, pipe, setup, overwrite):
 
     from cosmos_framework.inference.args import OmniSampleOverrides
 
+    def write_video_rgb(path: Path, frames: np.ndarray, fps: int, crf: int = 18) -> None:
+        t, h, w, _ = frames.shape
+        assert h % 2 == 0 and w % 2 == 0, (h, w)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with av.open(str(path), "w") as out:
+            st = out.add_stream("libx264", rate=fps)
+            st.width, st.height, st.pix_fmt = w, h, "yuv420p"
+            st.options = {"crf": str(crf), "preset": "medium"}
+            for fr in frames:
+                vf = av.VideoFrame.from_ndarray(np.ascontiguousarray(fr), format="rgb24")
+                for pkt in st.encode(vf):
+                    out.mux(pkt)
+            for pkt in st.encode():
+                out.mux(pkt)
+
+    def decode(path):
+        with av.open(path) as c:
+            frames = [f.to_ndarray(format="rgb24") for f in c.decode(video=0)]
+        return np.stack(frames)
+
     name = row["episode"]
     destination = output / f"{name}.mp4"
     count = row["job_num_frames"]
@@ -64,56 +84,44 @@ def run_episode(row, data, output, pipe, setup, overwrite):
     with tempfile.TemporaryDirectory(prefix=f".{name}-", dir=output) as directory:
         scratch = Path(directory)
         encoded = scratch / destination.name
-        with av.open(encoded, "w") as video:
-            stream = video.add_stream("libx264", rate=30)
-            stream.width, stream.height, stream.pix_fmt = 736, 544, "yuv420p"
-            stream.options = {"crf": "18", "preset": "medium"}
-            video.mux(stream.encode(av.VideoFrame.from_ndarray(np.ascontiguousarray(condition), format="rgb24")))
-            for start in range(0, generated, 300):
-                block = actions[start : min(start + 300, generated)]
-                chunk_name = f"{name}__c{start // 300:03d}"
-                observation = scratch / f"{chunk_name}.png"
-                action_path = scratch / f"{chunk_name}.json"
-                Image.fromarray(condition).save(observation)
-                action_path.write_text(json.dumps(block.tolist()))
-                request = OmniSampleOverrides(
-                    name=chunk_name,
-                    model_mode="forward_dynamics",
-                    prompt=row["prompt"],
-                    vision_path=str(observation),
-                    action_path=str(action_path),
-                    action_chunk_size=len(block),
-                    domain_name="robotwin_ee_abs",
-                    view_point="third_person_view",
-                    fps=16,
-                    image_size=480,
-                    num_steps=30,
-                    guidance=1.0,
-                    shift=5.0,
-                    seed=0,
-                    video_save_quality=8,
-                )
-                request.output_dir = setup.output_dir / chunk_name
-                sample = request.build_sample(model_config=pipe.model_config)
-                outputs = pipe.generate([sample])
-                if not outputs or outputs[0].status != "success":
-                    raise RuntimeError(f"{chunk_name}: generation failed")
-                with av.open(request.output_dir / "vision.mp4") as chunk:
-                    frames = iter(chunk.decode(video=0))
-                    next(frames)
-                    frames_written = 0
-                    for frame in frames:
-                        condition = frame.to_ndarray(format="rgb24")
-                        if condition.shape != (544, 736, 3):
-                            raise ValueError(f"{chunk_name}: the decoded chunk must use the benchmark canvas")
-                        video.mux(
-                            stream.encode(av.VideoFrame.from_ndarray(np.ascontiguousarray(condition), format="rgb24"))
-                        )
-                        frames_written += 1
-                    if frames_written != len(block):
-                        raise ValueError(f"{chunk_name}: got {frames_written} generated frames, expected {len(block)}")
-                shutil.rmtree(request.output_dir)
-            video.mux(stream.encode())
+        frames = [condition]
+        for start in range(0, generated, 300):
+            block = actions[start : min(start + 300, generated)]
+            chunk_name = f"{name}__c{start // 300:03d}"
+            observation = scratch / f"{chunk_name}.png"
+            action_path = scratch / f"{chunk_name}.json"
+            Image.fromarray(condition).save(observation)
+            action_path.write_text(json.dumps(block.tolist()))
+            request = OmniSampleOverrides(
+                name=chunk_name,
+                model_mode="forward_dynamics",
+                prompt=row["prompt"],
+                vision_path=str(observation),
+                action_path=str(action_path),
+                action_chunk_size=len(block),
+                domain_name="robotwin_ee_abs",
+                view_point="third_person_view",
+                fps=16,
+                image_size=480,
+                num_steps=30,
+                guidance=1.0,
+                shift=5.0,
+                seed=0,
+                video_save_quality=8,
+            )
+            request.output_dir = setup.output_dir / chunk_name
+            sample = request.build_sample(model_config=pipe.model_config)
+            outputs = pipe.generate([sample])
+            if not outputs or outputs[0].status != "success":
+                raise RuntimeError(f"{chunk_name}: generation failed")
+            clip = decode(request.output_dir / "vision.mp4")
+            if clip.shape != (len(block) + 1, 544, 736, 3):
+                raise ValueError(f"{chunk_name}: got {clip.shape}, expected {(len(block) + 1, 544, 736, 3)}")
+            frames.extend(clip[1:])
+            condition = clip[-1]
+            shutil.rmtree(request.output_dir)
+        rgb = np.stack(frames)
+        write_video_rgb(encoded, rgb, fps=30, crf=18)
         os.replace(encoded, destination)
     print(f"{destination.name}: {generated + 1} frames at 30 fps", flush=True)
 
