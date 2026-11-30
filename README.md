@@ -68,6 +68,9 @@ for installation and copyable commands for all four models.
 | `Innata-0-ACWM` | [Weights](https://huggingface.co/BAAI/Innata-0-ACWM/tree/main) | `acwm` | 17-frame MP4 |
 | `Innata-0-WAM-RoboDojo` | [Weights](https://huggingface.co/BAAI/Innata-0-WAM-RoboDojo/tree/main) | `robodojo` | 16 × Joint14 |
 | `Innata-0-WAM-RoboCasa365` | [Weights](https://huggingface.co/BAAI/Innata-0-WAM-RoboCasa365/tree/main) | `robocasa` | 16 × Control12 |
+| `Innata-0-WAM-RoboCasa365-OriginalCmd` | [Weights](https://huggingface.co/BAAI/Innata-0-WAM-RoboCasa365-OriginalCmd) | [Single-case evaluation](https://github.com/baai-eai/innata-framework-inference/tree/5ae796582e27555ca7e7183c3e22038516c08e65/examples/robocasa33k) | 16 × Control12 |
+
+**OriginalCmd** was fine-tuned on Human300 using only the original task instructions, without task plans. The 33k EMA checkpoint achieved **63.04%** (1,576/2,500) in our RoboCasa365 evaluation with CFG 2 and shift 5 on all tasks.
 
 See the [evaluation guide](docs/release-evaluation.md) and the
 [WorldArena guide](docs/acwm-worldarena.md) for paper benchmarks.
