@@ -3,6 +3,11 @@
 
 # Innata Framework Inference
 
+**RoboCasa365 v1.0.1: 63.04% overall (1,576/2,500 episodes).** In our closed-loop evaluation,
+Innata-0-WAM-RoboCasa365-OriginalCmd achieved 90.0% on Atomic-Seen, 64.125% on Composite-Seen,
+and 31.625% on Composite-Unseen. The policy used the original task instruction without a planner.
+[Evaluation tutorial](#robocasa365-closed-loop-evaluation)
+
 An inference runtime for **world action models (WAM)**. Given a visual
 observation and a task instruction, WAM predicts an action chunk while jointly
 modeling the future visual state. This repository provides the offline
@@ -60,6 +65,26 @@ The runner prints `PASS` after checking the output and reports the new
 directory under `outputs/release-smoke/`. See the [smoke test guide](docs/release-smoke.md)
 for installation and copyable commands for all four models.
 
+### RoboCasa365 closed-loop evaluation
+
+Use the [OriginalCmd weights](https://huggingface.co/BAAI/Innata-0-WAM-RoboCasa365-OriginalCmd)
+and follow the [setup instructions](examples/robocasa33k/README.md) for the checkpoint,
+VAE and simulator connection. Start the policy server in one terminal:
+
+```bash
+bash examples/robocasa33k/run.sh serve
+```
+
+In a second terminal with the same configuration, run one fixed case, then the full evaluation:
+
+```bash
+bash examples/robocasa33k/run.sh eval --case target50-001-00
+bash examples/robocasa33k/run.sh eval
+bash examples/robocasa33k/run.sh score
+```
+
+This recipe uses the 33k EMA checkpoint, CFG 2 and shift 5 for every task.
+
 ## Release checkpoint inference
 
 | Checkpoint | Hugging Face | Smoke test | Expected output |
@@ -68,10 +93,6 @@ for installation and copyable commands for all four models.
 | `Innata-0-ACWM` | [Weights](https://huggingface.co/BAAI/Innata-0-ACWM/tree/main) | `acwm` | 17-frame MP4 |
 | `Innata-0-WAM-RoboDojo` | [Weights](https://huggingface.co/BAAI/Innata-0-WAM-RoboDojo/tree/main) | `robodojo` | 16 × Joint14 |
 | `Innata-0-WAM-RoboCasa365` | [Weights](https://huggingface.co/BAAI/Innata-0-WAM-RoboCasa365/tree/main) | `robocasa` | 16 × Control12 |
-
-For the separate [RoboCasa365-OriginalCmd checkpoint](https://huggingface.co/BAAI/Innata-0-WAM-RoboCasa365-OriginalCmd),
-use the [33k EMA evaluation recipe](examples/robocasa33k/README.md). It uses the
-original instruction and shift 5 on every task, including composite tasks.
 
 See the [evaluation guide](docs/release-evaluation.md) and the
 [WorldArena guide](docs/acwm-worldarena.md) for paper benchmarks.
