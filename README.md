@@ -31,12 +31,11 @@ Innata Framework builds on [NVIDIA Cosmos Framework](https://github.com/NVIDIA/c
 
 ## WAM at a glance
 
-| | Offline WAM |
+| | RoboCasa365 OriginalCmd |
 | --- | --- |
-| Input | A task instruction, camera observations and robot state in the checkpoint's input format. |
-| Model | An action-capable checkpoint and its matching model configuration. |
-| Output | A predicted action chunk in `sample_outputs.json`; the visual rollout is an auxiliary output. |
-| Example | [Run the bundled RoboDojo request](#quick-start). |
+| Input | Original task command, three current camera views and State16. |
+| Output | 16 native Control12 actions at 20 Hz. |
+| Example | [Run one closed-loop episode](#robocasa365-closed-loop-evaluation). |
 
 For training, checkpoint conversion and export, see
 [Innata Framework](https://github.com/baai-eai/innata-framework). Both
@@ -51,19 +50,7 @@ Install the inference environment from the repository root.
 uv sync --no-dev --group cu130
 ```
 
-Set `INNATA_CHECKPOINT` to your local Hugging Face
-weights and `WAN_VAE` to your local Wan2.2 VAE. Run one of the bundled
-examples on an idle GPU. The example already includes the observation,
-request and robot state where applicable.
-
-```bash
-CUDA_VISIBLE_DEVICES=0 uv run --no-sync python examples/release-smoke/run.py robodojo \
-  --checkpoint "${INNATA_CHECKPOINT:?set your local weights}" --vae "${WAN_VAE:?set your local VAE}"
-```
-
-The runner prints `PASS` after checking the output and reports the new
-directory under `outputs/release-smoke/`. See the [smoke test guide](docs/release-smoke.md)
-for installation and copyable commands for all four models.
+Activate the installed environment in both terminals (`source .venv/bin/activate`).
 
 ### RoboCasa365 closed-loop evaluation
 
@@ -87,95 +74,29 @@ This recipe uses the 33k EMA checkpoint, CFG 2 and shift 5 for every task.
 
 ## Release checkpoint inference
 
-| Checkpoint | Hugging Face | Smoke test | Expected output |
-| --- | --- | --- | --- |
-| `Innata-0-Understanding` | [Weights](https://huggingface.co/BAAI/Innata-0-Understanding/tree/main) | `understanding` | Text response |
-| `Innata-0-ACWM` | [Weights](https://huggingface.co/BAAI/Innata-0-ACWM/tree/main) | `acwm` | 17-frame MP4 |
-| `Innata-0-WAM-RoboDojo` | [Weights](https://huggingface.co/BAAI/Innata-0-WAM-RoboDojo/tree/main) | `robodojo` | 16 × Joint14 |
-| `Innata-0-WAM-RoboCasa365` | [Weights](https://huggingface.co/BAAI/Innata-0-WAM-RoboCasa365/tree/main) | `robocasa` | 16 × Control12 |
-
-See the [evaluation guide](docs/release-evaluation.md) and the
-[WorldArena guide](docs/acwm-worldarena.md) for paper benchmarks.
+[**BAAI/Innata-0-WAM-RoboCasa365-OriginalCmd**](https://huggingface.co/BAAI/Innata-0-WAM-RoboCasa365-OriginalCmd) is the checkpoint evaluated on this branch. RoboCasa fine-tuning used Human300 demonstrations with their original commands. We report the EMA weights at iteration 33,000 (fixed EMA decay 0.995). Use the [download and evaluation instructions](examples/robocasa33k/README.md) to select the matching snapshot.
 
 ## WAM inputs
 
-The [example request](examples/wam.json) contains:
+The **only task instruction** is the original RoboCasa dataset command, unchanged throughout the episode. For example, the language field for `target50-001-00` in the [case manifest](examples/robocasa33k/cases.json) is:
 
 ```json
-{
-  "name": "wam_action",
-  "model_mode": "wam",
-  "prompt": "Pick up the object and place it on the tray.",
-  "vision_path": "observation.png",
-  "domain_name": "bridge_orig_lerobot",
-  "view_point": "ego_view",
-  "action_chunk_size": 16,
-  "image_size": 256,
-  "fps": 5,
-  "seed": 42
-}
+{"command": "Close the lid blender by securely placing the lid on top."}
 ```
 
-| Field | Meaning |
-| --- | --- |
-| `model_mode` | `wam` predicts action and future vision conditioned on the first visual frame. |
-| `prompt` / `vision_path` | Task text and the observation image or video. |
-| `domain_name` | Selects the legacy action-domain mapping; it must match the checkpoint and robot representation. |
-| `action_chunk_size` | Number of action steps requested. |
-| `image_size`, `fps`, `view_point` | Observation preprocessing and temporal/viewpoint metadata. Match these to the checkpoint's training contract. |
-| `seed` | Sampling seed. |
+This excerpt shows the instruction, not the entire HTTP request. Unlike the detailed-command example on the main branch, this recipe does not rewrite the command or send `task_plan`, `plan`, `current_task` or `history_task` (not even as empty fields).
 
-The generic offline path derives action width from its
-[domain registry](cosmos_framework/data/generator/action/utils/domain_utils.py).
-The example domain has 10 raw action dimensions. Some domains, including
-`libero` and `hand_pose`, have variable widths and are not supported by this
-generic WAM path. The request and model must agree on action ordering,
-normalization, coordinate frames and timing.
+At each decision, the [request builder](cosmos_framework/scripts/eval_robocasa.py) serializes the command together with camera layout, embodiment and timing metadata into `prompt`. It also supplies the latest left external, wrist and right external images (JPEG95 per view, tiled into one image) and the current 16-dimensional robot state. Only the command stays fixed; the observations update after each action chunk.
 
 ## Action output
 
-After a successful run, the action sequence is in
-`outputs/wam/wam_action/sample_outputs.json` under
-`outputs[0].content.action`:
-
-```bash
-uv run --no-sync python - <<'PY'
-import json
-from pathlib import Path
-
-result = json.loads(Path("outputs/wam/wam_action/sample_outputs.json").read_text())
-if result["status"] != "success":
-    raise RuntimeError(result.get("message"))
-actions = result["outputs"][0]["content"]["action"]
-print(f"Predicted {len(actions)} action steps")
-print("First step:", actions[0])
-PY
-```
-
-The same sample directory may contain `vision.mp4` and other metadata. Action
-units and normalization are checkpoint- and domain-specific: verify the
-checkpoint's contract and evaluate the policy before using its outputs for
-robot control.
+The policy server returns a `16 × 12` action array in `outputs[0].content.action`. Each row is one native RoboCasa control step. The client executes up to 16 steps at 20 Hz, then queries the policy again unless the episode has ended. It does not request predicted video.
 
 ## Checkpoint compatibility
 
-`--checkpoint-path` accepts a registered model name or a local checkpoint
-directory. Use an **action-capable WAM checkpoint**, not an arbitrary video-only
-checkpoint. Local safetensors exports need matching model metadata or an
-explicit `--config-file`; local model-only DCP loading needs a matching
-standalone inference YAML. To supply one, add `--config-file "$WAM_CONFIG"`
-to the command above after setting `WAM_CONFIG` to that file. These local
-formats and custom WAM checkpoints have not been validated end to end in this
-candidate.
+Set `WAM_HF` to the **downloaded OriginalCmd snapshot directory**, not an individual shard or a training checkpoint. Keep the seven safetensors shards, `model.safetensors.index.json`, `config.json` and bundled tokenizer files together. The export contains EMA weights only; no online/EMA switch or training YAML is needed. Supply a compatible Wan2.2 VAE separately via `WAN_VAE`.
 
-The generic WAM template above uses legacy domains. Use the model-specific
-templates in [Release checkpoint inference](#release-checkpoint-inference)
-for RoboDojo and RoboCasa, whose Action128 contracts include State and
-checkpoint-specific normalization.
-
-Sampling defaults are in
-[`defaults/wam/sample_args.json`](cosmos_framework/inference/defaults/wam/sample_args.json);
-other modes are available in code but are not the focus of this release.
+Use the [RoboCasa release server](cosmos_framework/scripts/serve_release_wam.py) with the native State16 / Control12 contract. To match the reported score, use CFG 2, shift 5 on **all** tasks, 30 denoising steps and seed `42 + chunk_index` (starting at zero).
 
 ## Project layout
 
@@ -186,52 +107,6 @@ cosmos_framework/
   scripts/        offline inference entry point
 examples/         WAM request template
 ```
-
-## Optional FlagGems operators for text-to-video
-
-[FlagGems](https://github.com/flagos-ai/FlagGems) provides optional Triton
-implementations of PyTorch operators. Set up the Innata inference environment
-first, then install the Python package into that environment. See the
-[FlagGems documentation](https://flagos-ai.github.io/FlagGems/) and
-[installation guide](https://flagos-ai.github.io/FlagGems/getting-started/install/).
-
-```bash
-uv pip install --python .venv/bin/python 'flag-gems==5.0.2'
-```
-
-From the repository root, set `VIDEO_CHECKPOINT` to a compatible video
-checkpoint. If it needs a separate model configuration, pass
-`--config-file path/to/config.yaml` before the heredoc. This example uses the
-existing offline CLI and activates FlagGems only during generation.
-
-```bash
-uv run --no-sync python - \
-  -i examples/text-to-video.json \
-  -o outputs/t2v-flaggems \
-  --checkpoint-path "${VIDEO_CHECKPOINT:?set a compatible video checkpoint}" \
-  --seed 42 --no-use-torch-compile <<'PYTHON'
-import flag_gems
-from cosmos_framework.inference.common.inference import Inference
-from cosmos_framework.scripts.inference import main
-
-generate = Inference.generate
-
-def generate_with_gems(self, *args, **kwargs):
-    with flag_gems.use_gems(
-        include=[
-            "_index_put_impl_", "index_put", "index_put_",
-            "sum", "sum_dim", "sum_out", "sum_dim_out",
-        ],
-    ):
-        return generate(self, *args, **kwargs)
-
-Inference.generate = generate_with_gems
-main()
-PYTHON
-```
-
-The example uses standard Triton. Direct FlashAttention 3 calls keep their
-existing backend. Performance depends on the workload and hardware.
 
 ## License
 
