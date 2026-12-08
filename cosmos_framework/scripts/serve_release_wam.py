@@ -27,17 +27,27 @@ def main():
     parser.add_argument("--quantization-include-regex", action="append")
     parser.add_argument("--quantization-exclude-regex", action="append", default=[])
     parser.add_argument("--profile-request", type=int, help="Write kernel timings for this 1-based request")
+    parser.add_argument(
+        "--profile-full-request",
+        action="store_true",
+        help="Trace the selected request, including all denoising steps",
+    )
     parser.add_argument("--calibration-output", type=Path)
     parser.add_argument("--calibration-save-every", type=int, default=1)
     parser.add_argument("--smoothquant-statistics", type=Path)
     parser.add_argument("--smoothquant-alpha", type=float, default=0.5)
     parser.add_argument("--eager", action="store_true")
+    parser.add_argument("--cuda-graphs", action="store_true", help="Enable CUDA graphs for compiled language blocks")
     args = parser.parse_args()
 
     if args.calibration_save_every <= 0:
         parser.error("--calibration-save-every must be positive")
     if args.profile_request is not None and args.profile_request <= 0:
         parser.error("--profile-request must be positive")
+    if args.profile_full_request and args.profile_request is None:
+        parser.error("--profile-full-request requires --profile-request")
+    if args.cuda_graphs and args.eager:
+        parser.error("--cuda-graphs requires compiled inference")
     if args.calibration_output is not None and (args.quantization_method is not None or not args.eager):
         parser.error("--calibration-output requires eager BF16 inference (--eager without quantization)")
     if args.smoothquant_statistics is not None and args.quantization_method != "fp8":
@@ -102,7 +112,7 @@ def main():
         quantization_exclude_regex=args.quantization_exclude_regex,
         compiled_region="language",
         compile_dynamic=False,
-        use_cuda_graphs=False,
+        use_cuda_graphs=args.cuda_graphs,
         guardrails=False,
         dp_shard_size=1,
         dp_replicate_size=1,
@@ -115,6 +125,7 @@ def main():
         "weight_variant": "ema",
         "ema_weights": True,
         "compile": not args.eager,
+        "cuda_graphs": args.cuda_graphs,
         "quantization": {
             "method": setup.quantization_method,
             "granularity": setup.quantization_fp8_granularity,
@@ -146,6 +157,7 @@ def main():
                     torch.cuda.reset_peak_memory_stats()
                     original_velocity = self.model._get_velocity
                     trace = None
+                    forward_count = 0
 
                     def profile_first_velocity(**kwargs):
                         nonlocal trace
@@ -156,12 +168,27 @@ def main():
                             torch.cuda.synchronize()
                         return value
 
-                    self.model._get_velocity = profile_first_velocity
+                    def mark_velocity(**kwargs):
+                        nonlocal forward_count
+                        forward_count += 1
+                        with torch.profiler.record_function("wam.denoiser_forward"):
+                            return original_velocity(**kwargs)
+
+                    self.model._get_velocity = (
+                        mark_velocity if args.profile_full_request else profile_first_velocity
+                    )
                     try:
-                        result = super().execute(request, batch)
+                        if args.profile_full_request:
+                            torch.cuda.synchronize()
+                            with torch.profiler.profile(activities=activities) as trace:
+                                with torch.profiler.record_function("wam.execute"):
+                                    result = super().execute(request, batch)
+                                torch.cuda.synchronize()
+                        else:
+                            result = super().execute(request, batch)
                     finally:
                         del self.model._get_velocity
-                    if trace is None:
+                    if trace is None or (args.profile_full_request and not forward_count):
                         raise RuntimeError("The selected request did not execute a velocity forward")
                     rows = [
                         {
@@ -172,12 +199,17 @@ def main():
                         }
                         for entry in trace.key_averages()
                     ]
-                    (output / "kernel-profile.json").write_text(json.dumps({
+                    if args.profile_full_request:
+                        trace.export_chrome_trace(str(output / "kernel-trace.json.gz"))
+                    summary = {
                         "request_number": self.requests_seen,
-                        "profile_scope": "first_denoiser_forward",
+                        "profile_scope": "full_request" if args.profile_full_request else "first_denoiser_forward",
                         "cuda_peak_allocated_bytes": torch.cuda.max_memory_allocated(),
                         "events": rows,
-                    }, indent=2) + "\n")
+                    }
+                    if args.profile_full_request:
+                        summary["denoiser_forward_count"] = forward_count
+                    (output / "kernel-profile.json").write_text(json.dumps(summary, indent=2) + "\n")
                     return result
 
             service_class = ProfiledService
