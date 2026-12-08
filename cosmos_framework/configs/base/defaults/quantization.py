@@ -34,6 +34,14 @@ class QuantizationConfig:
         validator=attrs.validators.in_({"per_row", "per_tensor"}),
     )
 
+    fp8_weight_dtype: str = attrs.field(default="e4m3", validator=attrs.validators.in_({"e4m3", "e5m2"}))
+    fp8_activation_dtype: str = attrs.field(default="e4m3", validator=attrs.validators.in_({"e4m3", "e5m2"}))
+
+    fp8_fast_accum: bool | None = None
+
+    smoothquant_statistics: str | None = None
+    smoothquant_alpha: float = 0.5
+
     # How to select parameters to select for the quantization. Each key is a
     # regular expression matched against a module's fully-qualified name with
     # `re.search` (a plain substring is still a valid pattern, so substring-style

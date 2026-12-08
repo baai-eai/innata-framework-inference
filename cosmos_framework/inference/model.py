@@ -782,7 +782,7 @@ class Cosmos3OmniModel(transformers.PreTrainedModel):
                     # Drop loader references before replacing weights, so the original
                     # BF16 storage can be reclaimed as each module is quantized.
                     del state_dict
-                    apply_quantization_inplace(model.model.net, quantization_config)
+                    model.model._quantized_module_names = apply_quantization_inplace(model.model.net, quantization_config)
                     return model
                 state_dict = get_model_state_dict(model)
                 _raise_on_missing_vision_keys(checkpoint_path, state_dict)
@@ -809,7 +809,7 @@ class Cosmos3OmniModel(transformers.PreTrainedModel):
 
             finish_copy_initialization(state_dict, action_pending)
         del state_dict
-        apply_quantization_inplace(model.model.net, quantization_config)
+        model.model._quantized_module_names = apply_quantization_inplace(model.model.net, quantization_config)
         return model
 
     @classmethod

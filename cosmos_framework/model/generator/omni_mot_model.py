@@ -302,12 +302,19 @@ class OmniMoTModel(ImaginaireModel):
         if self.config.tower_structure == "three_tower":
             if self.config.parallelism.context_parallel_shard_degree != 1:
                 raise ValueError("three_tower currently requires context_parallel_shard_degree=1")
+            quantization = self.config.quantization
+            parallelism = self.config.parallelism
+            runtime_inference_fp8 = (
+                quantization.method == "fp8"
+                and parallelism.enable_inference_mode
+                and parallelism.data_parallel_shard_degree == 1
+            )
             if (
-                self.config.lora_enabled
-                or self.config.quantization.method is not None
-                or self.config.quantization.modelopt_fp8_checkpoint_path
+                (self.config.lora_enabled if lora_enabled is None else lora_enabled)
+                or (quantization.method is not None and not runtime_inference_fp8)
+                or quantization.modelopt_fp8_checkpoint_path
             ):
-                raise ValueError("three_tower parity requires dense, unquantized weights without LoRA")
+                raise ValueError("three_tower supports runtime FP8 only for unsharded inference without LoRA")
         # Build model network and parallelize it.
         lora_enabled = self.config.lora_enabled if lora_enabled is None else lora_enabled
         with torch.device("meta"):
@@ -3608,7 +3615,7 @@ class OmniMoTModel(ImaginaireModel):
                     )
                     if small_action_memories is not None:
                         memory = small_action_memories[0 if tokens is cond_tokens else 1]
-                    return self._get_velocity(
+                    velocity_args = dict(
                         net=net,
                         noise_x=noise_x,
                         timestep=timestep,
@@ -3620,6 +3627,12 @@ class OmniMoTModel(ImaginaireModel):
                         memory=memory,
                         has_noisy_actions=has_noisy_actions,
                     )
+                    calibration = getattr(self, "_activation_calibration", None)
+                    if calibration is None:
+                        return self._get_velocity(**velocity_args)
+                    branch = "conditional" if tokens is cond_tokens else "unconditional"
+                    with calibration.observe_step(branch, num_steps):
+                        return self._get_velocity(**velocity_args)
 
                 needs_text_cfg = guidance != 1.0
                 if needs_text_cfg and guidance_interval is not None:

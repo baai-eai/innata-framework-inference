@@ -732,6 +732,12 @@ class QuantizationArgs(ArgsBase):
     quantization_method: QuantizationMethod | None
     quantization_include_regex: list[str]
     quantization_exclude_regex: list[str]
+    quantization_fp8_granularity: Literal["per_row", "per_tensor"] = "per_row"
+    quantization_fp8_weight_dtype: Literal["e4m3", "e5m2"] = "e4m3"
+    quantization_fp8_activation_dtype: Literal["e4m3", "e5m2"] = "e4m3"
+    quantization_fp8_fast_accum: bool | None = None
+    quantization_smoothquant_statistics: str | None = None
+    quantization_smoothquant_alpha: float = 0.5
 
 
 class QuantizationOverrides(OverridesBase):
@@ -745,6 +751,12 @@ class QuantizationOverrides(OverridesBase):
     quantization_include_regex: list[str] = ["language_model.model.layers"]
     """Regexes matched against module FQNs; a Linear is quantized only if it matches one (empty = all)."""
     quantization_exclude_regex: list[str] = pydantic.Field(default_factory=list)
+    quantization_fp8_granularity: Literal["per_row", "per_tensor"] = "per_row"
+    quantization_fp8_weight_dtype: Literal["e4m3", "e5m2"] = "e4m3"
+    quantization_fp8_activation_dtype: Literal["e4m3", "e5m2"] = "e4m3"
+    quantization_fp8_fast_accum: bool | None = None
+    quantization_smoothquant_statistics: str | None = None
+    quantization_smoothquant_alpha: float = 0.5
     """Regexes matched against module FQNs; a Linear is skipped if it matches any."""
 
     def build_quantization(self) -> QuantizationArgs:

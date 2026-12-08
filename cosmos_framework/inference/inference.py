@@ -1172,6 +1172,12 @@ class OmniInference(Inference):
     def _get_quantization_config(cls, setup_args: SetupArgs) -> QuantizationConfig:
         return QuantizationConfig(
             method=setup_args.quantization_method,
+            fp8_granularity=setup_args.quantization_fp8_granularity,
+            fp8_weight_dtype=setup_args.quantization_fp8_weight_dtype,
+            fp8_activation_dtype=setup_args.quantization_fp8_activation_dtype,
+            fp8_fast_accum=setup_args.quantization_fp8_fast_accum,
+            smoothquant_statistics=setup_args.quantization_smoothquant_statistics,
+            smoothquant_alpha=setup_args.quantization_smoothquant_alpha,
             include_regex=list(setup_args.quantization_include_regex),
             exclude_regex=list(setup_args.quantization_exclude_regex),
         )

@@ -719,6 +719,41 @@ def _get_validated_quantization_fqns(model: nn.Module, filter_fn: Callable[[nn.M
     return matched_fqns
 
 
+def apply_smoothquant_inplace(
+    model: nn.Module,
+    matched_fqns: list[str],
+    activation_amax: dict[str, list[float]],
+    alpha: float,
+) -> None:
+    """Rebalance Linear inputs and weights before native FP8 conversion."""
+    if not 0 <= alpha <= 1:
+        raise ValueError("SmoothQuant alpha must be in [0, 1]")
+
+    scales = {}
+    for name in matched_fqns:
+        canonical_name = ".".join(part for part in name.split(".") if part != "_orig_mod")
+        module = model.get_submodule(name)
+        if canonical_name not in activation_amax:
+            raise ValueError(f"No SmoothQuant activation statistics for {canonical_name}")
+        maxima = torch.as_tensor(activation_amax[canonical_name], dtype=torch.float32, device=module.weight.device)
+        if maxima.shape != (module.in_features,) or not maxima.isfinite().all() or (maxima < 0).any():
+            raise ValueError(f"Invalid SmoothQuant activation statistics for {canonical_name}")
+        weight_amax = module.weight.detach().abs().amax(dim=0).float()
+        scale = maxima.clamp_min(1e-5).pow(alpha) / weight_amax.clamp_min(1e-5).pow(1 - alpha)
+        scales[name] = scale.clamp(1e-3, 1e3)
+
+    def scale_inputs(module, args):
+        x, *rest = args
+        return (x / module._smoothquant_scale.to(dtype=x.dtype), *rest)
+
+    with torch.no_grad():
+        for name, scale in scales.items():
+            module = model.get_submodule(name)
+            module.weight.copy_((module.weight.float() * scale).to(module.weight.dtype))
+            module.register_buffer("_smoothquant_scale", scale, persistent=False)
+            module.register_forward_pre_hook(scale_inputs)
+
+
 def apply_quantization_inplace(model: nn.Module, quantization_config: QuantizationConfig) -> list[str]:
     """Apply quantization in place via ``quantize_`` (replaces weights with quantized tensors).
 
@@ -744,6 +779,13 @@ def apply_quantization_inplace(model: nn.Module, quantization_config: Quantizati
 
     filter_fn = _get_filter_fn(quantization_config)
     matched_fqns = _get_validated_quantization_fqns(model, filter_fn)
+    if quantization_config.smoothquant_statistics is not None:
+        if quantization_config.method != "fp8":
+            raise ValueError("SmoothQuant currently requires the runtime FP8 recipe")
+        with open(quantization_config.smoothquant_statistics, encoding="utf-8") as stream:
+            activation_amax = json.load(stream)["activation_amax"]
+        apply_smoothquant_inplace(model, matched_fqns, activation_amax, quantization_config.smoothquant_alpha)
+
 
     from torchao.prototype.mx_formats import (
         MXDynamicActivationMXWeightConfig,
@@ -800,9 +842,21 @@ def apply_quantization_inplace(model: nn.Module, quantization_config: Quantizati
         # better accuracy) or PerTensor (single scale, slightly faster); both are
         # supported on Hopper.
         granularity = PerRow() if quantization_config.fp8_granularity == "per_row" else PerTensor()
+        from torchao.float8.inference import Float8MMConfig
+
+        dtypes = {"e4m3": torch.float8_e4m3fn, "e5m2": torch.float8_e5m2}
+        mm_config = (
+            None if quantization_config.fp8_fast_accum is None
+            else Float8MMConfig(use_fast_accum=quantization_config.fp8_fast_accum)
+        )
         quantize_(
             model,
-            config=Float8DynamicActivationFloat8WeightConfig(granularity=granularity),
+            config=Float8DynamicActivationFloat8WeightConfig(
+                granularity=granularity,
+                weight_dtype=dtypes[quantization_config.fp8_weight_dtype],
+                activation_dtype=dtypes[quantization_config.fp8_activation_dtype],
+                mm_config=mm_config,
+            ),
             filter_fn=filter_fn,
         )
 
