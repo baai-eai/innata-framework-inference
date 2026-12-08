@@ -843,6 +843,7 @@ def apply_quantization_inplace(model: nn.Module, quantization_config: Quantizati
         # supported on Hopper.
         granularity = PerRow() if quantization_config.fp8_granularity == "per_row" else PerTensor()
         from torchao.float8.inference import Float8MMConfig
+        from torchao.quantization.quantize_.workflows import Float8Tensor
 
         dtypes = {"e4m3": torch.float8_e4m3fn, "e5m2": torch.float8_e5m2}
         mm_config = (
@@ -855,10 +856,22 @@ def apply_quantization_inplace(model: nn.Module, quantization_config: Quantizati
                 granularity=granularity,
                 weight_dtype=dtypes[quantization_config.fp8_weight_dtype],
                 activation_dtype=dtypes[quantization_config.fp8_activation_dtype],
+                # TorchAO 0.16 otherwise divides all-zero activation groups by zero.
+                activation_value_lb=1e-12,
                 mm_config=mm_config,
             ),
             filter_fn=filter_fn,
         )
+        # TorchAO exposes a scale floor for activations only. In its plain FP8
+        # weight layout, reset groups with an underflowed or zero scale to zero.
+        with torch.no_grad():
+            for name in matched_fqns:
+                weight = model.get_submodule(name).weight
+                if isinstance(weight, Float8Tensor):
+                    zero_scale = weight.scale == 0
+                    if zero_scale.any():
+                        weight.qdata.view(torch.uint8).masked_fill_(zero_scale, 0)
+                        weight.scale.masked_fill_(zero_scale, 1.0)
 
     else:
         raise ValueError(f"Unsupported quantization method: {quantization_config.method}")
