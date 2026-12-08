@@ -150,14 +150,27 @@ def run_episode(case, directory, environment, http, args):
     case_id = case["case_id"]
     suite = case["match"]["suite"]
     shift = 8.0 if args.protocol == "mixed-shift" and suite != "atomic_seen" else 5.0
+    policy_config = {
+        "quantization": args.model_info.get("quantization"),
+        "compile": args.model_info.get("compile"),
+    }
     summary_path = directory / "summary.json"
     if summary_path.is_file():
         summary = json.loads(summary_path.read_text())
         if summary["status"] == "completed":
             if (summary["case_id"], summary["checkpoint"], summary["shift"]) != (case_id, args.checkpoint, shift):
                 raise ValueError(f"{case_id}: an existing result uses another policy or protocol")
+            previous = summary.get("policy_config")
+            quantization = policy_config["quantization"] or {}
+            if (previous is None and quantization.get("method") is not None) or (
+                previous is not None and previous != policy_config
+            ):
+                raise ValueError(f"{case_id}: an existing result uses a different inference configuration")
             return
     request_id = uuid.uuid4().hex
+    started = time.monotonic()
+    model_seconds = 0.0
+    simulation_seconds = 0.0
     directory = directory / request_id
     directory.mkdir(parents=True, exist_ok=False)
     summary = {
@@ -166,6 +179,7 @@ def run_episode(case, directory, environment, http, args):
         "shift": shift,
         "checkpoint": args.checkpoint,
         "weight_variant": "ema",
+        "policy_config": policy_config,
     }
     observation = None
     try:
@@ -185,14 +199,18 @@ def run_episode(case, directory, environment, http, args):
                 break
             path = directory / f"step_{step:05d}.png"
             request = make_request(observation, case, path, seed=42 + chunk, shift=shift)
+            t = time.monotonic()
             commands = policy_actions(http, args.model_url, request, args.checkpoint)
+            model_seconds += time.monotonic() - t
             remaining = observation.metadata["horizon"] - step
             if args.max_control_steps:
                 remaining = min(remaining, args.max_control_steps - step)
             commands = commands[:remaining]
+            t = time.monotonic()
             observation = environment.step(
                 observation, commands, request_id=f"{request_id}-step-{step}", return_transitions=True
             )
+            simulation_seconds += time.monotonic() - t
             applied = observation.arrays["applied_actions"]
             np.testing.assert_array_equal(applied, commands[: len(applied)])
             if len(applied) < len(commands) and not observation.done:
@@ -220,6 +238,11 @@ def run_episode(case, directory, environment, http, args):
             if observation is not None:
                 environment.close(observation.environment_id)
         finally:
+            summary.update(
+                elapsed_seconds=time.monotonic() - started,
+                model_seconds=model_seconds,
+                simulation_seconds=simulation_seconds,
+            )
             record = directory / "summary.json"
             record.write_text(json.dumps(summary, indent=2) + "\n")
             record.replace(summary_path)
@@ -254,6 +277,8 @@ def main():
     output = args.output_dir.resolve()
     sys.path.insert(0, str(args.sdk_zip.resolve(strict=True)))
 
+    import fcntl
+
     import requests
     import torch
     from robocasa_env_client.client import Client
@@ -272,8 +297,13 @@ def main():
             "robocasa",
         ):
             raise ValueError("Model server does not match the selected RoboCasa checkpoint")
+        args.model_info = info
         for name in selected[args.shard_index :: args.num_shards]:
-            run_episode(cases[name], output / name, environment, http, args)
+            directory = output / name
+            directory.mkdir(parents=True, exist_ok=True)
+            with (directory / ".rollout.lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                run_episode(cases[name], directory, environment, http, args)
 
 
 if __name__ == "__main__":
