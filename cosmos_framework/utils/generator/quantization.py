@@ -4,12 +4,9 @@
 
 """Low-precision quantization helpers for the Cosmos3 VFM MoT network.
 
-Quantization is applied via torchao's :func:`apply_quantization_inplace`, which
-uses the ``quantize_`` path to replace each selected weight with a quantized
-tensor subclass in place. Because the live parameter becomes a tensor subclass,
-this only works on unsharded (plain-tensor) params and is therefore restricted
-to replicated inference (``data_parallel_shard_degree == 1``); it cannot be
-applied to an FSDP-sharded model whose params are ``DTensor`` shards.
+Runtime quantization uses TorchAO tensor subclasses for floating-point recipes
+and native integer GEMMs for INT8 and W4A8. These recipes require unsharded
+weights and are restricted to replicated inference (``data_parallel_shard_degree == 1``).
 
 ModelOpt FP8 checkpoint loading installs the exported E4M3 weights and static
 scales into TorchAO tensor subclasses without calibration or re-quantization.
@@ -62,6 +59,86 @@ class _ModelOptFloat8Linear(nn.Linear):
         flat_inputs = inputs.reshape(-1, inputs.shape[-1])
         flat_outputs = F.linear(flat_inputs, self.weight, self.bias)
         return flat_outputs.reshape(output_shape)
+
+
+def _quantize_symmetric_rows(values: torch.Tensor, quant_max: int) -> tuple[torch.Tensor, torch.Tensor]:
+    values = values.float()
+    scale = (values.abs().amax(dim=-1, keepdim=True) / quant_max).clamp_min(torch.finfo(torch.float32).tiny)
+    quantized = (values / scale).round().clamp(-quant_max, quant_max).to(torch.int8)
+    return quantized, scale
+
+
+class _Int8Linear(nn.Module):
+    """Symmetric per-row W8A8 with FP32 scaling and native INT32 accumulation."""
+
+    def __init__(self, linear: nn.Linear):
+        super().__init__()
+        self.out_features = linear.out_features
+        self.in_padding = -linear.in_features % 8
+        out_padding = -linear.out_features % 8
+        weight, weight_scale = _quantize_symmetric_rows(linear.weight.detach(), 127)
+        if self.in_padding or out_padding:
+            weight = F.pad(weight, (0, self.in_padding, 0, out_padding))
+        self.register_buffer("weight", weight)
+        self.register_buffer("weight_scale", weight_scale.T.contiguous())
+        self.register_buffer("bias", linear.bias.detach() if linear.bias is not None else None)
+        self.register_buffer("_smoothquant_scale", getattr(linear, "_smoothquant_scale", None), persistent=False)
+
+    def forward(self, inputs: torch.Tensor) -> torch.Tensor:
+        output_shape = (*inputs.shape[:-1], self.out_features)
+        if inputs.numel() == 0:
+            return inputs.new_empty(output_shape)
+        if self._smoothquant_scale is not None:
+            inputs = inputs / self._smoothquant_scale.to(dtype=inputs.dtype)
+        inputs = inputs.reshape(-1, inputs.shape[-1])
+        activations, activation_scale = _quantize_symmetric_rows(inputs, 127)
+        token_count = activations.shape[0]
+        # CUDA _int_mm requires M > 16 and K/N divisible by 8.
+        token_padding = max(0, 17 - token_count)
+        if self.in_padding or token_padding:
+            activations = F.pad(activations, (0, self.in_padding, 0, token_padding))
+        result = torch._int_mm(activations, self.weight.T)[:token_count, :self.out_features]
+        result = result.float() * activation_scale * self.weight_scale
+        if self.bias is not None:
+            result = result + self.bias
+        return result.to(inputs.dtype).reshape(output_shape)
+
+
+class _Int4Linear(nn.Module):
+    """Groupwise packed INT4 weights and dynamic per-token INT8 activations."""
+
+    def __init__(self, linear: nn.Linear):
+        super().__init__()
+        from cosmos_framework.utils.generator.int4_gemm import INT4_GROUP_SIZE, int4_gemm
+
+        self.out_features = linear.out_features
+        self.in_padding = -linear.in_features % INT4_GROUP_SIZE
+        self._gemm = int4_gemm
+        weight = linear.weight.detach()
+        if self.in_padding:
+            weight = F.pad(weight, (0, self.in_padding))
+        groups = weight.reshape(self.out_features, -1, INT4_GROUP_SIZE)
+        quantized, scale = _quantize_symmetric_rows(groups, 7)
+        nibbles = quantized.reshape(self.out_features, -1).to(torch.uint8) & 15
+        packed_weight = nibbles[:, 0::2] | (nibbles[:, 1::2] << 4)
+        self.register_buffer("weight", packed_weight.T.contiguous())
+        self.register_buffer("weight_scale", scale.squeeze(-1).T.contiguous())
+        self.register_buffer("bias", linear.bias.detach() if linear.bias is not None else None)
+        self.register_buffer("_smoothquant_scale", getattr(linear, "_smoothquant_scale", None), persistent=False)
+
+    def forward(self, inputs: torch.Tensor) -> torch.Tensor:
+        output_shape = (*inputs.shape[:-1], self.out_features)
+        if inputs.numel() == 0:
+            return inputs.new_empty(output_shape)
+        if self._smoothquant_scale is not None:
+            inputs = inputs / self._smoothquant_scale.to(dtype=inputs.dtype)
+        flat_inputs = inputs.reshape(-1, inputs.shape[-1])
+        if self.in_padding:
+            flat_inputs = F.pad(flat_inputs, (0, self.in_padding))
+        activations, activation_scale = _quantize_symmetric_rows(flat_inputs, 127)
+        return self._gemm(
+            activations, activation_scale, self.weight, self.weight_scale, self.bias, inputs.dtype
+        ).reshape(output_shape)
 
 
 _torchao_fsdp_support_installed = False
@@ -719,13 +796,12 @@ def _get_validated_quantization_fqns(model: nn.Module, filter_fn: Callable[[nn.M
     return matched_fqns
 
 
-def apply_smoothquant_inplace(
+def _smoothquant_scales(
     model: nn.Module,
     matched_fqns: list[str],
     activation_amax: dict[str, list[float]],
     alpha: float,
-) -> None:
-    """Rebalance Linear inputs and weights before native FP8 conversion."""
+) -> dict[str, torch.Tensor]:
     if not 0 <= alpha <= 1:
         raise ValueError("SmoothQuant alpha must be in [0, 1]")
 
@@ -741,7 +817,10 @@ def apply_smoothquant_inplace(
         weight_amax = module.weight.detach().abs().amax(dim=0).float()
         scale = maxima.clamp_min(1e-5).pow(alpha) / weight_amax.clamp_min(1e-5).pow(1 - alpha)
         scales[name] = scale.clamp(1e-3, 1e3)
+    return scales
 
+
+def _scale_linear_inputs_inplace(model: nn.Module, scales: dict[str, torch.Tensor]) -> None:
     def scale_inputs(module, args):
         x, *rest = args
         return (x / module._smoothquant_scale.to(dtype=x.dtype), *rest)
@@ -754,21 +833,18 @@ def apply_smoothquant_inplace(
             module.register_forward_pre_hook(scale_inputs)
 
 
+def apply_smoothquant_inplace(
+    model: nn.Module,
+    matched_fqns: list[str],
+    activation_amax: dict[str, list[float]],
+    alpha: float,
+) -> None:
+    """Rebalance Linear inputs and weights before weight-activation quantization."""
+    _scale_linear_inputs_inplace(model, _smoothquant_scales(model, matched_fqns, activation_amax, alpha))
+
+
 def apply_quantization_inplace(model: nn.Module, quantization_config: QuantizationConfig) -> list[str]:
-    """Apply quantization in place via ``quantize_`` (replaces weights with quantized tensors).
-
-    This is the replication path. ``quantize_`` replaces each weight with a
-    quantized tensor subclass as the live parameter, which only works when the
-    parameters are plain tensors. It therefore cannot be applied to an already
-    FSDP-sharded model (the params are ``DTensor`` shards), so it is restricted
-    to replicated inference (``data_parallel_shard_degree == 1``).
-
-    These configs (``MXDynamicActivationMXWeightConfig`` /
-    ``NVFP4DynamicActivationNVFP4WeightConfig`` /
-    ``Float8DynamicActivationFloat8WeightConfig``) are inference-only (PTQ) and
-    have no backward support. For the sharded case use ``apply_quantization``
-    (the module-swap path) instead; both functions are currently inference
-    paths, selected by whether FSDP is sharding the model.
+    """Apply runtime inference PTQ to a replicated model.
 
     Returns:
         Sorted fully qualified names of the matched modules.
@@ -779,24 +855,46 @@ def apply_quantization_inplace(model: nn.Module, quantization_config: Quantizati
 
     filter_fn = _get_filter_fn(quantization_config)
     matched_fqns = _get_validated_quantization_fqns(model, filter_fn)
+    integer_quantization = quantization_config.method in ("int8", "w4a8")
+    if integer_quantization and "" in matched_fqns:
+        raise ValueError("Integer quantization requires Linear modules inside a model")
+    activation_amax = None
     if quantization_config.smoothquant_statistics is not None:
-        if quantization_config.method != "fp8":
-            raise ValueError("SmoothQuant currently requires the runtime FP8 recipe")
+        if quantization_config.method not in ("fp8", "int8", "w4a8"):
+            raise ValueError("SmoothQuant requires runtime FP8, INT8 or W4A8 quantization")
         with open(quantization_config.smoothquant_statistics, encoding="utf-8") as stream:
             activation_amax = json.load(stream)["activation_amax"]
+    if quantization_config.awq_scales is not None:
+        if quantization_config.method != "w4a8":
+            raise ValueError("AWQ scales require W4A8 quantization")
+        from cosmos_framework.utils.generator.int4_gemm import INT4_GROUP_SIZE
+
+        with open(quantization_config.awq_scales, encoding="utf-8") as stream:
+            awq_metadata = json.load(stream)
+        if awq_metadata.get("group_size", INT4_GROUP_SIZE) != INT4_GROUP_SIZE:
+            raise ValueError(f"W4A8 requires AWQ scales fitted with group size {INT4_GROUP_SIZE}")
+        awq_scales = awq_metadata["input_scales"]
+        combined_scales = (
+            _smoothquant_scales(model, matched_fqns, activation_amax, quantization_config.smoothquant_alpha)
+            if activation_amax is not None
+            else {}
+        )
+        for name in matched_fqns:
+            canonical_name = ".".join(part for part in name.split(".") if part != "_orig_mod")
+            module = model.get_submodule(name)
+            if canonical_name not in awq_scales:
+                raise ValueError(f"No AWQ input scales for {canonical_name}")
+            scale = torch.as_tensor(awq_scales[canonical_name], dtype=torch.float32, device=module.weight.device)
+            if scale.shape != (module.in_features,) or not scale.isfinite().all() or (scale <= 0).any():
+                raise ValueError(f"Invalid AWQ input scales for {canonical_name}")
+            if name in combined_scales:
+                scale = scale * combined_scales[name]
+                if not scale.isfinite().all() or (scale <= 0).any():
+                    raise ValueError(f"Invalid combined SmoothQuant and AWQ scales for {canonical_name}")
+            combined_scales[name] = scale
+        _scale_linear_inputs_inplace(model, combined_scales)
+    elif activation_amax is not None:
         apply_smoothquant_inplace(model, matched_fqns, activation_amax, quantization_config.smoothquant_alpha)
-
-
-    from torchao.prototype.mx_formats import (
-        MXDynamicActivationMXWeightConfig,
-        NVFP4DynamicActivationNVFP4WeightConfig,
-    )
-    from torchao.quantization import (
-        Float8DynamicActivationFloat8WeightConfig,
-        PerRow,
-        PerTensor,
-        quantize_,
-    )
 
     def _reclaim_and_log_gpu_memory(tag: str) -> None:
         # synchronize() + gc.collect() + empty_cache() are load-bearing, not passive
@@ -813,6 +911,36 @@ def apply_quantization_inplace(model: nn.Module, quantization_config: Quantizati
         log.info(f"GPU memory ({tag}): {free / 2**30:.2f} GiB free / {total / 2**30:.2f} GiB total")
 
     _reclaim_and_log_gpu_memory("before quantization")
+    if integer_quantization:
+        linear_type = _Int8Linear if quantization_config.method == "int8" else _Int4Linear
+        for name in matched_fqns:
+            linear = model.get_submodule(name)
+            assert isinstance(linear, nn.Linear)
+            model.set_submodule(name, linear_type(linear))
+    else:
+        _apply_torchao_quantization(model, quantization_config, filter_fn, matched_fqns)
+    _reclaim_and_log_gpu_memory("after quantization")
+    log.info(f"Applied runtime PTQ method={quantization_config.method}, matched_count={len(matched_fqns)}")
+    log.debug(f"Runtime PTQ matched_fqns={matched_fqns}")
+    return matched_fqns
+
+
+def _apply_torchao_quantization(
+    model: nn.Module,
+    quantization_config: QuantizationConfig,
+    filter_fn: Callable[[nn.Module, str], bool],
+    matched_fqns: list[str],
+) -> None:
+    from torchao.prototype.mx_formats import (
+        MXDynamicActivationMXWeightConfig,
+        NVFP4DynamicActivationNVFP4WeightConfig,
+    )
+    from torchao.quantization import (
+        Float8DynamicActivationFloat8WeightConfig,
+        PerRow,
+        PerTensor,
+        quantize_,
+    )
 
     if quantization_config.method == "mxfp8":
         quantize_(
@@ -875,8 +1003,3 @@ def apply_quantization_inplace(model: nn.Module, quantization_config: Quantizati
 
     else:
         raise ValueError(f"Unsupported quantization method: {quantization_config.method}")
-
-    _reclaim_and_log_gpu_memory("after quantization")
-    log.info(f"Applied runtime PTQ method={quantization_config.method}, matched_count={len(matched_fqns)}")
-    log.debug(f"Runtime PTQ matched_fqns={matched_fqns}")
-    return matched_fqns

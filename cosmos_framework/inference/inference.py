@@ -1178,6 +1178,7 @@ class OmniInference(Inference):
             fp8_fast_accum=setup_args.quantization_fp8_fast_accum,
             smoothquant_statistics=setup_args.quantization_smoothquant_statistics,
             smoothquant_alpha=setup_args.quantization_smoothquant_alpha,
+            awq_scales=setup_args.quantization_awq_scales,
             include_regex=list(setup_args.quantization_include_regex),
             exclude_regex=list(setup_args.quantization_exclude_regex),
         )
