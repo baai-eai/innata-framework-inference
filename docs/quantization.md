@@ -173,6 +173,19 @@ these startup measurements apply to the BF16-to-quantized conversion path.
 FP8 delivered the higher warm request throughput. W4A8 used the least
 steady-state device memory and ran more slowly.
 
+### Packed checkpoint replay
+
+For each released checkpoint, the H100 replay matched the corresponding
+startup-conversion recipe on all 6,912 action values from 36 request pairs.
+The pairs cover 12 inputs over one warmup pass and two measured passes, with
+CUDA Graphs enabled. The 2,500-episode results above come from startup
+conversion. This replay tests the equivalence of the two loading paths.
+
+| Recipe | Startup peak, conversion → packed (MiB) | Steady peak, conversion → packed (MiB) | Packed warm action chunks/s |
+| --- | ---: | ---: | ---: |
+| FP8 SmoothQuant | 34,405 → 22,775 | 25,501 → 23,997 | 3.49 |
+| W4A8 SmoothQuant + AWQ | 34,567 → 17,535 | 22,003 → 18,773 | 1.45 |
+
 ## Rebuild a packed checkpoint
 
 The exporter checks the 29k EMA fingerprint and writes a safetensors directory
