@@ -97,6 +97,7 @@ from cosmos_framework.utils.generator.dtensor_helper import DTensorFastEmaModelU
 from cosmos_framework.utils.generator.model_weights_stats import WeightTrainingStat
 from cosmos_framework.utils.generator.parallelism import ParallelDims
 from cosmos_framework.utils.generator.quantization import swap_modelopt_fp8_linears_on_meta
+from cosmos_framework.utils.generator.quantized_checkpoint import prepare_packed_linears
 from cosmos_framework.utils.inference_seed import modality_noise_seed
 from cosmos_framework.utils.lazy_config import LazyDict
 from cosmos_framework.utils.lazy_config import instantiate as lazy_instantiate
@@ -439,6 +440,13 @@ class OmniMoTModel(ImaginaireModel):
         if self.config.quantization.modelopt_fp8_checkpoint_path:
             swap_modelopt_fp8_linears_on_meta(net, self.config.quantization.modelopt_fp8_target_fqns)
 
+        packed_method = self.config.quantization.packed_checkpoint_method
+        if packed_method is not None:
+            # Cast ordinary parameters before installing packed weights and FP32 scales.
+            # Otherwise a later `.to(dtype=...)` would convert those buffers to BF16.
+            net = net.to(dtype=dtype)
+            prepare_packed_linears(net, packed_method, self.config.quantization.packed_checkpoint_modules)
+
         if getattr(self, "_enable_fp8_training", False) and self.config.fp8_training.enabled:
             from cosmos_framework.model.generator.fp8_training import convert_fp8_training
 
@@ -455,7 +463,8 @@ class OmniMoTModel(ImaginaireModel):
         )
 
         with misc.timer("move model from meta and broadcast model states"):
-            net = net.to(dtype=dtype)
+            if packed_method is None:
+                net = net.to(dtype=dtype)
             net.to_empty(device=DEVICE)
             if torch.device(DEVICE).type not in ("cpu", "meta"):
                 # Weight initialization is not needed for other devices (cpu,

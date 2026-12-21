@@ -107,7 +107,7 @@ class _Int8Linear(nn.Module):
 class _Int4Linear(nn.Module):
     """Groupwise packed INT4 weights and dynamic per-token INT8 activations."""
 
-    def __init__(self, linear: nn.Linear):
+    def __init__(self, linear: nn.Linear, *, packed_checkpoint: bool = False):
         super().__init__()
         from cosmos_framework.utils.generator.int4_gemm import INT4_GROUP_SIZE, int4_gemm
 
@@ -115,16 +115,24 @@ class _Int4Linear(nn.Module):
         self.in_padding = -linear.in_features % INT4_GROUP_SIZE
         self._gemm = int4_gemm
         weight = linear.weight.detach()
-        if self.in_padding:
-            weight = F.pad(weight, (0, self.in_padding))
-        groups = weight.reshape(self.out_features, -1, INT4_GROUP_SIZE)
-        quantized, scale = _quantize_symmetric_rows(groups, 7)
-        nibbles = quantized.reshape(self.out_features, -1).to(torch.uint8) & 15
-        packed_weight = nibbles[:, 0::2] | (nibbles[:, 1::2] << 4)
-        self.register_buffer("weight", packed_weight.T.contiguous())
-        self.register_buffer("weight_scale", scale.squeeze(-1).T.contiguous())
+        if packed_checkpoint:
+            padded_inputs = linear.in_features + self.in_padding
+            packed_weight = weight.new_empty((padded_inputs // 2, self.out_features), dtype=torch.uint8)
+            weight_scale = weight.new_empty((padded_inputs // INT4_GROUP_SIZE, self.out_features), dtype=torch.float32)
+            input_scale = weight.new_empty((linear.in_features,), dtype=torch.float32)
+        else:
+            if self.in_padding:
+                weight = F.pad(weight, (0, self.in_padding))
+            groups = weight.reshape(self.out_features, -1, INT4_GROUP_SIZE)
+            quantized, scale = _quantize_symmetric_rows(groups, 7)
+            nibbles = quantized.reshape(self.out_features, -1).to(torch.uint8) & 15
+            packed_weight = (nibbles[:, 0::2] | (nibbles[:, 1::2] << 4)).T.contiguous()
+            weight_scale = scale.squeeze(-1).T.contiguous()
+            input_scale = getattr(linear, "_smoothquant_scale", None)
+        self.register_buffer("weight", packed_weight)
+        self.register_buffer("weight_scale", weight_scale)
         self.register_buffer("bias", linear.bias.detach() if linear.bias is not None else None)
-        self.register_buffer("_smoothquant_scale", getattr(linear, "_smoothquant_scale", None), persistent=False)
+        self.register_buffer("_smoothquant_scale", input_scale, persistent=packed_checkpoint)
 
     def forward(self, inputs: torch.Tensor) -> torch.Tensor:
         output_shape = (*inputs.shape[:-1], self.out_features)
@@ -820,17 +828,21 @@ def _smoothquant_scales(
     return scales
 
 
-def _scale_linear_inputs_inplace(model: nn.Module, scales: dict[str, torch.Tensor]) -> None:
+def _register_linear_input_scale(module: nn.Linear, scale: torch.Tensor) -> None:
     def scale_inputs(module, args):
         x, *rest = args
         return (x / module._smoothquant_scale.to(dtype=x.dtype), *rest)
 
+    module.register_buffer("_smoothquant_scale", scale, persistent=False)
+    module.register_forward_pre_hook(scale_inputs)
+
+
+def _scale_linear_inputs_inplace(model: nn.Module, scales: dict[str, torch.Tensor]) -> None:
     with torch.no_grad():
         for name, scale in scales.items():
             module = model.get_submodule(name)
             module.weight.copy_((module.weight.float() * scale).to(module.weight.dtype))
-            module.register_buffer("_smoothquant_scale", scale, persistent=False)
-            module.register_forward_pre_hook(scale_inputs)
+            _register_linear_input_scale(module, scale)
 
 
 def apply_smoothquant_inplace(

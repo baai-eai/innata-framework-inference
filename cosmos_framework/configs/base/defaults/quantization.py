@@ -72,3 +72,7 @@ class QuantizationConfig:
     # index by the loader, which knows the diffusers key mapping; passed through
     # the config so the meta-device swap in ``build_net`` needs no mapper.
     modelopt_fp8_target_fqns: list[str] = attrs.field(factory=list)
+
+    # Internal settings derived from an Innata packed checkpoint manifest.
+    packed_checkpoint_method: str | None = None
+    packed_checkpoint_modules: list[str] = attrs.field(factory=list)

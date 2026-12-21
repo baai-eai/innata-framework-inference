@@ -26,7 +26,7 @@ def main():
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--host", default="localhost")
     parser.add_argument("--port", type=int, required=True)
-    parser.add_argument("--sampling-mode", choices=SAMPLING_MODES, default=RELEASE_SAMPLING)
+    parser.add_argument("--sampling-mode", choices=SAMPLING_MODES)
     parser.add_argument("--quantization-method", choices=("fp8", "int8", "w4a8"))
     parser.add_argument("--fp8-granularity", choices=("per_row", "per_tensor"), default="per_row")
     parser.add_argument("--fp8-weight-dtype", choices=("e4m3", "e5m2"), default="e4m3")
@@ -81,12 +81,46 @@ def main():
     profile = read_hf_config(checkpoint).get("innata_wam_profile")
     if profile not in WAM_CHECKPOINT_NAMES or not (checkpoint / "model.safetensors.index.json").is_file():
         parser.error(f"--checkpoint-path must be an exported {release_names} HF EMA checkpoint")
-    if args.sampling_mode != RELEASE_SAMPLING and profile != "robocasa":
-        parser.error("--sampling-mode is only supported for RoboCasa")
     if not vae.is_file() or int(os.environ.get("WORLD_SIZE", "1")) != 1:
         parser.error("use a local Wan2.2 VAE and one process per GPU")
     if (args.calibration_output is not None or args.profile_request is not None) and profile != "robocasa":
         parser.error("Calibration and profiling currently support RoboCasa only")
+
+    os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
+
+    from cosmos_framework.inference.common.init import init_script
+
+    init_script(env={"COSMOS_TRAINING": "0", "COSMOS_INTERNAL": "0"})
+
+    from cosmos_framework.utils.generator.quantized_checkpoint import PACKED_SMOOTHQUANT_ALPHA, read_packed_quantization
+
+    try:
+        packed = read_packed_quantization(checkpoint)
+    except ValueError as error:
+        parser.error(str(error))
+    if packed is not None:
+        if profile != "robocasa" or args.sampling_mode not in (None, packed.sampling_mode):
+            parser.error(f"This packed RoboCasa checkpoint uses --sampling-mode {packed.sampling_mode}")
+        if (
+            args.quantization_method is not None
+            or args.smoothquant_statistics is not None
+            or args.awq_scales is not None
+            or args.calibration_output is not None
+            or args.quantization_include_regex
+            or args.quantization_exclude_regex
+            or args.fp8_fast_accum is not None
+            or args.fp8_granularity != "per_row"
+            or args.fp8_weight_dtype != "e4m3"
+            or args.fp8_activation_dtype != "e4m3"
+            or args.smoothquant_alpha != 0.5
+        ):
+            parser.error("Use the recipe and scales stored in the packed checkpoint")
+        args.sampling_mode = packed.sampling_mode
+    elif args.sampling_mode is None:
+        args.sampling_mode = RELEASE_SAMPLING
+    if args.sampling_mode != RELEASE_SAMPLING and profile != "robocasa":
+        parser.error("--sampling-mode is only supported for RoboCasa")
+
     smoothquant_statistics = (
         args.smoothquant_statistics.resolve(strict=True) if args.smoothquant_statistics is not None else None
     )
@@ -110,12 +144,6 @@ def main():
                 current_sha is not None and awq_metadata.get("smoothquant_alpha") != args.smoothquant_alpha
             ):
                 parser.error("--awq-scales was calibrated with different SmoothQuant settings")
-    os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
-
-    from cosmos_framework.inference.common.init import init_script
-
-    init_script(env={"COSMOS_TRAINING": "0", "COSMOS_INTERNAL": "0"})
-
     import torch
     import uvicorn
 
@@ -207,6 +235,30 @@ def main():
         )
         if awq_scales_sha256 is not None:
             info["quantization"]["awq_scales_sha256"] = awq_scales_sha256
+    if packed is not None:
+        info["quantization"].update(
+            method=packed.method,
+            recipe=packed.recipe,
+            prepacked=True,
+            source_checkpoint_sha256=packed.source_checkpoint_sha256,
+            smoothquant_alpha=PACKED_SMOOTHQUANT_ALPHA,
+            smoothquant_statistics_sha256=packed.smoothquant_statistics_sha256,
+            awq_scales_sha256=packed.awq_scales_sha256,
+        )
+        if packed.method == "fp8":
+            info["quantization"]["fast_accum"] = True
+        else:
+            from cosmos_framework.utils.generator.int4_gemm import INT4_GROUP_SIZE
+
+            info["quantization"].update(
+                granularity="weight_groupwise_activation_per_row",
+                weight_dtype="int4",
+                activation_dtype="int8",
+                accumulator_dtype="int32",
+                scale_dtype="float32",
+                weight_group_size=INT4_GROUP_SIZE,
+                weight_layout="packed_nibbles",
+            )
     if profile == "robodojo":
         info["sft_profile"] = profile
     if args.sampling_mode in DMD2_STEP_COUNTS:
