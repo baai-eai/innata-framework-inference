@@ -175,14 +175,15 @@ steady-state device memory and ran more slowly.
 
 ## Rebuild a packed checkpoint
 
-The exporter converts the exact 29k EMA base on CPU and checks its fingerprint.
-It writes a new safetensors directory containing the model configuration,
-tokenizer, packed weights, scales and calibration files.
+The exporter checks the 29k EMA fingerprint and writes a safetensors directory
+with the model configuration, tokenizer, packed weights, scales and calibration
+files. Use `--device cuda` to reproduce the H100 packing path used for the
+release. The exporter also supports CPU packing for local experiments.
 
 ```bash
-OMP_NUM_THREADS=4 uv run --no-sync python -m cosmos_framework.scripts.export_quantized_wam \
+CUDA_VISIBLE_DEVICES=0 OMP_NUM_THREADS=4 uv run --no-sync python -m cosmos_framework.scripts.export_quantized_wam \
   --checkpoint-path "$BASE_CHECKPOINT" --output-dir checkpoints/robocasa-fp8-export \
-  --recipe fp8-sq --smoothquant-statistics "$FP8_CAL/mixed96-1v1a.stats.json"
+  --recipe fp8-sq --device cuda --smoothquant-statistics "$FP8_CAL/mixed96-1v1a.stats.json"
 ```
 
 For W4A8 use `--recipe w4a8-sq-awq`, the SmoothQuant statistics in `$W4A8_CAL`,

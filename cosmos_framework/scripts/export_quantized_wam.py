@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, BAAI
 # SPDX-License-Identifier: Apache-2.0
 
-"""Export a packed Innata-0 RoboCasa365 quantization recipe on CPU."""
+"""Export a packed Innata-0 RoboCasa365 quantization recipe."""
 
 import argparse
 import hashlib
@@ -17,8 +17,10 @@ from safetensors import safe_open
 from safetensors.torch import save_file
 from torch import nn
 
+from cosmos_framework.configs.base.defaults.quantization import QuantizationConfig
 from cosmos_framework.inference.robocasa_sampling import checkpoint_fingerprint
 from cosmos_framework.utils.generator.quantization import (
+    _apply_torchao_quantization,
     _Int4Linear,
     _scale_linear_inputs_inplace,
     _smoothquant_scales,
@@ -66,7 +68,7 @@ def _pack_linear(
     holder = nn.Sequential(linear)
     input_scale = _smoothquant_scales(holder, ["0"], {"0": activation_amax}, PACKED_SMOOTHQUANT_ALPHA)["0"]
     if awq_scales is not None:
-        awq = torch.tensor(awq_scales, dtype=torch.float32)
+        awq = torch.as_tensor(awq_scales, dtype=torch.float32, device=weight.device)
         if awq.shape != input_scale.shape or not awq.isfinite().all() or (awq <= 0).any():
             raise ValueError("Invalid AWQ input scales")
         input_scale = input_scale * awq
@@ -78,7 +80,17 @@ def _pack_linear(
         packed = _Int4Linear(linear)
         return packed.weight, packed.weight_scale, input_scale
 
+    if weight.is_cuda:
+        _apply_torchao_quantization(
+            holder,
+            QuantizationConfig(method="fp8", fp8_fast_accum=True),
+            lambda module, name: name == "0",
+            ["0"],
+        )
+        return linear.weight.qdata.contiguous(), linear.weight.scale.contiguous(), input_scale
+
     from torchao.quantization import PerRow
+    from torchao.quantization.quantize_.common import KernelPreference
     from torchao.quantization.quantize_.workflows import Float8Tensor
 
     # Use the same plain weight packing as TorchAO's dynamic FP8 handler.
@@ -87,6 +99,7 @@ def _pack_linear(
         linear.weight.detach(),
         float8_dtype=torch.float8_e4m3fn,
         granularity=PerRow(),
+        kernel_preference=KernelPreference.TORCH,
     )
     zero_scale = packed.scale == 0
     if zero_scale.any():
@@ -103,6 +116,7 @@ def _export_shard(
     activation_amax: dict[str, list[float]],
     awq_scales: dict[str, list[float]],
     method: str,
+    device: torch.device,
 ) -> tuple[list[str], int]:
     tensors = {}
     with safe_open(source, framework="pt", device="cpu") as shard:
@@ -114,12 +128,13 @@ def _export_shard(
             if fqn is not None:
                 try:
                     tensor, weight_scale, input_scale = _pack_linear(
-                        tensor, activation_amax[fqn], awq_scales.get(fqn), method
+                        tensor.to(device), activation_amax[fqn], awq_scales.get(fqn), method
                     )
                 except ValueError as error:
                     raise ValueError(f"{key}: {error}") from error
-                tensors[f"{_PREFIX}{fqn}.weight_scale"] = weight_scale
-                tensors[f"{_PREFIX}{fqn}._smoothquant_scale"] = input_scale
+                tensor = tensor.cpu()
+                tensors[f"{_PREFIX}{fqn}.weight_scale"] = weight_scale.cpu()
+                tensors[f"{_PREFIX}{fqn}._smoothquant_scale"] = input_scale.cpu()
             tensors[key] = tensor
         save_file(tensors, destination, metadata=shard.metadata())
     total_size = sum(tensor.nbytes for tensor in tensors.values())
@@ -132,6 +147,7 @@ def export(
     recipe: str,
     smoothquant_statistics: Path,
     awq_scales_path: Path | None,
+    device: str = "cpu",
 ) -> None:
     checkpoint = checkpoint.resolve(strict=True)
     destination = destination.resolve()
@@ -140,6 +156,9 @@ def export(
     if (awq_scales_path is not None) != (recipe == "w4a8-sq-awq"):
         raise ValueError("Provide --awq-scales for w4a8-sq-awq only")
     method = PACKED_RECIPES[recipe]
+    packing_device = torch.device(device)
+    if packing_device.type == "cuda" and not torch.cuda.is_available():
+        raise ValueError("CUDA weight packing requires a visible CUDA device")
 
     if checkpoint_fingerprint(checkpoint) != _BASE_SHA256:
         raise ValueError("These recipes require the evaluated Innata-0-WAM-RoboCasa365 29k BF16 EMA checkpoint")
@@ -200,7 +219,14 @@ def export(
         total_size = 0
         for shard_name, expected_keys in sorted(shards.items()):
             keys, size = _export_shard(
-                checkpoint / shard_name, out / shard_name, expected_keys, modules, activation_amax, awq_scales, method
+                checkpoint / shard_name,
+                out / shard_name,
+                expected_keys,
+                modules,
+                activation_amax,
+                awq_scales,
+                method,
+                packing_device,
             )
             weight_map.update(dict.fromkeys(keys, shard_name))
             total_size += size
@@ -217,6 +243,7 @@ def export(
             "source_checkpoint_sha256": _BASE_SHA256,
             "modules": sorted(expected_modules),
             "smoothquant_alpha": PACKED_SMOOTHQUANT_ALPHA,
+            "packing_device": packing_device.type,
             "calibration": {
                 "smoothquant_statistics_sha256": sq_digest,
                 "awq_scales_sha256": awq_digest,
@@ -236,8 +263,11 @@ def main() -> None:
     parser.add_argument("--recipe", choices=tuple(PACKED_RECIPES), required=True)
     parser.add_argument("--smoothquant-statistics", type=Path, required=True)
     parser.add_argument("--awq-scales", type=Path)
+    parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu", help="Device used to pack Linear weights")
     args = parser.parse_args()
-    export(args.checkpoint_path, args.output_dir, args.recipe, args.smoothquant_statistics, args.awq_scales)
+    export(
+        args.checkpoint_path, args.output_dir, args.recipe, args.smoothquant_statistics, args.awq_scales, args.device
+    )
 
 
 if __name__ == "__main__":
