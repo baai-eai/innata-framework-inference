@@ -54,6 +54,11 @@ from cosmos_framework.utils.generator.quantization import (
     is_modelopt_fp8_checkpoint,
     plan_modelopt_fp8_targets,
 )
+from cosmos_framework.utils.generator.quantized_checkpoint import (
+    finish_packed_linears,
+    read_packed_quantization,
+    validate_packed_tensors,
+)
 
 if TYPE_CHECKING:
     from cosmos_framework.model.generator.omni_mot_model import OmniMoTModel
@@ -700,11 +705,35 @@ class Cosmos3OmniModel(transformers.PreTrainedModel):
         if quantization_config.method is not None and parallelism_config.data_parallel_shard_degree > 1:
             raise ValueError("Quantization is not supported for DP sharded models.")
 
+        packed = read_packed_quantization(checkpoint_path)
+        if packed is not None:
+            if (
+                quantization_config.method is not None
+                or quantization_config.smoothquant_statistics is not None
+                or quantization_config.awq_scales is not None
+            ):
+                raise ValueError("Use an Innata packed checkpoint without runtime quantization or calibration settings")
+            if (
+                _is_diffusers_checkpoint(checkpoint_path)
+                or CheckpointType.from_path(checkpoint_path) != CheckpointType.HF
+            ):
+                raise ValueError("Innata packed loading requires native HF safetensors")
+            if parallelism_config.data_parallel_shard_degree > 1 or (
+                torch.distributed.is_initialized() and torch.distributed.get_world_size() > 1
+            ):
+                raise ValueError("Innata packed checkpoints require single-rank inference")
+            if config.model.get("config", {}).get("action_tower_init") == "copy_gen":
+                raise ValueError("Innata packed checkpoints contain the action tower weights")
+            config.quantization["packed_checkpoint_method"] = packed.method
+            config.quantization["packed_checkpoint_modules"] = list(packed.modules)
+
         # ModelOpt FP8 checkpoints ship already-quantized E4M3 weights plus static
         # scales. The target linears are swapped to FP8 modules on the meta device
         # during `build_net` — before FSDP wrap and materialization — so both the
         # sharded and replicated paths work and peak memory follows the FP8 weights.
         modelopt_checkpoint = is_modelopt_fp8_checkpoint(checkpoint_path)
+        if packed is not None and modelopt_checkpoint:
+            raise ValueError("A checkpoint must declare a single packed weight format")
         if modelopt_checkpoint and quantization_config.method is not None:
             raise ValueError(
                 "A ModelOpt FP8 checkpoint is already quantized; do not also request runtime quantization."
@@ -782,7 +811,7 @@ class Cosmos3OmniModel(transformers.PreTrainedModel):
                     # Drop loader references before replacing weights, so the original
                     # BF16 storage can be reclaimed as each module is quantized.
                     del state_dict
-                    apply_quantization_inplace(model.model.net, quantization_config)
+                    model.model._quantized_module_names = apply_quantization_inplace(model.model.net, quantization_config)
                     return model
                 state_dict = get_model_state_dict(model)
                 _raise_on_missing_vision_keys(checkpoint_path, state_dict)
@@ -798,6 +827,8 @@ class Cosmos3OmniModel(transformers.PreTrainedModel):
             from cosmos_framework.model.generator.mot.action_tower import validate_checkpoint_initialization
 
             validate_checkpoint_initialization(state_dict, storage_reader.read_metadata().state_dict_metadata)
+        if packed is not None:
+            validate_packed_tensors(packed, state_dict, storage_reader.read_metadata().state_dict_metadata)
         # A single-rank server still initializes a process group. It needs no
         # collective plan exchange. This also surfaces load errors directly,
         # avoiding traceback/code-object pickling in collective error handling.
@@ -809,7 +840,11 @@ class Cosmos3OmniModel(transformers.PreTrainedModel):
 
             finish_copy_initialization(state_dict, action_pending)
         del state_dict
-        apply_quantization_inplace(model.model.net, quantization_config)
+        model.model._quantized_module_names = (
+            finish_packed_linears(model.model.net, packed)
+            if packed is not None
+            else apply_quantization_inplace(model.model.net, quantization_config)
+        )
         return model
 
     @classmethod

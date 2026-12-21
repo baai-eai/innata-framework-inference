@@ -396,7 +396,7 @@ def prepare_wam_request(
     return prepared, batch
 
 
-def create_app(service: Any) -> FastAPI:
+def create_app(service: Any, *, profile_on_main_thread: bool = False) -> FastAPI:
     """Original Cosmos /generate request and response types, with Action128 extras."""
     from fastapi import FastAPI, HTTPException
     from fastapi.staticfiles import StaticFiles
@@ -436,7 +436,6 @@ def create_app(service: Any) -> FastAPI:
             "contract_fingerprint": stable_hash(service.spec),
         }
 
-    @app.post("/generate", response_model=SampleOutputs)
     def generate(request: OmniSampleOverrides):
         if request.model and request.model != model_name:
             raise HTTPException(
@@ -455,4 +454,12 @@ def create_app(service: Any) -> FastAPI:
         finally:
             lock.release()
 
+    if profile_on_main_thread:
+        # Kineto requires registration and profiling on the same thread.
+        async def generate_on_main_thread(request: OmniSampleOverrides):
+            return generate(request)
+
+        app.post("/generate", response_model=SampleOutputs)(generate_on_main_thread)
+    else:
+        app.post("/generate", response_model=SampleOutputs)(generate)
     return app

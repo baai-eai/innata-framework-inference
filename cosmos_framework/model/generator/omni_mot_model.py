@@ -50,6 +50,7 @@ from cosmos_framework.model.generator.algorithm.loss.load_balancing import compu
 from cosmos_framework.model.generator.diffusion.rectified_flow import RectifiedFlow
 from cosmos_framework.model.generator.diffusion.samplers.edm import EDMSampler
 from cosmos_framework.model.generator.diffusion.samplers.fixed_step import FixedStepSampler
+from cosmos_framework.model.generator.diffusion.samplers.joint_euler import JointEulerSchedule, sample_joint_euler
 from cosmos_framework.model.generator.diffusion.samplers.unipc import UniPCSampler, UniPCSamplerConfig
 from cosmos_framework.model.generator.mot.context_parallel_utils import (
     broadcast_context_parallel_object,
@@ -96,6 +97,7 @@ from cosmos_framework.utils.generator.dtensor_helper import DTensorFastEmaModelU
 from cosmos_framework.utils.generator.model_weights_stats import WeightTrainingStat
 from cosmos_framework.utils.generator.parallelism import ParallelDims
 from cosmos_framework.utils.generator.quantization import swap_modelopt_fp8_linears_on_meta
+from cosmos_framework.utils.generator.quantized_checkpoint import prepare_packed_linears
 from cosmos_framework.utils.inference_seed import modality_noise_seed
 from cosmos_framework.utils.lazy_config import LazyDict
 from cosmos_framework.utils.lazy_config import instantiate as lazy_instantiate
@@ -302,12 +304,19 @@ class OmniMoTModel(ImaginaireModel):
         if self.config.tower_structure == "three_tower":
             if self.config.parallelism.context_parallel_shard_degree != 1:
                 raise ValueError("three_tower currently requires context_parallel_shard_degree=1")
+            quantization = self.config.quantization
+            parallelism = self.config.parallelism
+            runtime_inference_quantization = (
+                quantization.method in ("fp8", "int8", "w4a8")
+                and parallelism.enable_inference_mode
+                and parallelism.data_parallel_shard_degree == 1
+            )
             if (
-                self.config.lora_enabled
-                or self.config.quantization.method is not None
-                or self.config.quantization.modelopt_fp8_checkpoint_path
+                (self.config.lora_enabled if lora_enabled is None else lora_enabled)
+                or (quantization.method is not None and not runtime_inference_quantization)
+                or quantization.modelopt_fp8_checkpoint_path
             ):
-                raise ValueError("three_tower parity requires dense, unquantized weights without LoRA")
+                raise ValueError("three_tower supports runtime FP8, INT8 and W4A8 only for unsharded inference without LoRA")
         # Build model network and parallelize it.
         lora_enabled = self.config.lora_enabled if lora_enabled is None else lora_enabled
         with torch.device("meta"):
@@ -431,6 +440,13 @@ class OmniMoTModel(ImaginaireModel):
         if self.config.quantization.modelopt_fp8_checkpoint_path:
             swap_modelopt_fp8_linears_on_meta(net, self.config.quantization.modelopt_fp8_target_fqns)
 
+        packed_method = self.config.quantization.packed_checkpoint_method
+        if packed_method is not None:
+            # Cast ordinary parameters before installing packed weights and FP32 scales.
+            # Otherwise a later `.to(dtype=...)` would convert those buffers to BF16.
+            net = net.to(dtype=dtype)
+            prepare_packed_linears(net, packed_method, self.config.quantization.packed_checkpoint_modules)
+
         if getattr(self, "_enable_fp8_training", False) and self.config.fp8_training.enabled:
             from cosmos_framework.model.generator.fp8_training import convert_fp8_training
 
@@ -447,7 +463,8 @@ class OmniMoTModel(ImaginaireModel):
         )
 
         with misc.timer("move model from meta and broadcast model states"):
-            net = net.to(dtype=dtype)
+            if packed_method is None:
+                net = net.to(dtype=dtype)
             net.to_empty(device=DEVICE)
             if torch.device(DEVICE).type not in ("cpu", "meta"):
                 # Weight initialization is not needed for other devices (cpu,
@@ -2894,6 +2911,7 @@ class OmniMoTModel(ImaginaireModel):
         packed_sequence_template: PackedSequence | None = None,
         memory: MemoryState | None = None,
         has_noisy_actions: bool,
+        action_timestep: torch.Tensor | None = None,
     ) -> list[torch.Tensor]:
         """
         Compute velocity prediction for a single sampling step.
@@ -2910,6 +2928,7 @@ class OmniMoTModel(ImaginaireModel):
                      vision (and optionally action) noise.
                      len(noise_x) == B, noise_x[i] is shape (D)
             timestep: Current timestep for each sample
+            action_timestep: Independent timestep for noisy action tokens, if supplied.
             text_tokens: Tokenized text for each sample
             sequence_plans: Pre-computed sequence plans (from _prepare_inference_data)
             gen_data_clean: Pre-computed clean data (from _prepare_inference_data)
@@ -3050,6 +3069,11 @@ class OmniMoTModel(ImaginaireModel):
             )
             if has_action and not has_noisy_actions and packed_sequence.action is not None:
                 packed_sequence.action.tokens = [x.to(**self.tensor_kwargs) for x in x0_action_tokens]
+
+        if action_timestep is not None:
+            if not has_noisy_actions or packed_sequence.action is None:
+                raise ValueError("An independent action timestep requires noisy action tokens")
+            self._copy_timestep_to_template(packed_sequence.action.timesteps, action_timestep)
 
         # --- Network forward ---
         out = self.denoise(
@@ -3291,6 +3315,7 @@ class OmniMoTModel(ImaginaireModel):
         upsample_seed: int | None = None,
         reuse_small_action_und: bool = False,
         reuse_small_action_metadata: bool = False,
+        joint_euler_sigmas: JointEulerSchedule | None = None,
         **kwargs,
     ) -> dict[str, list[torch.Tensor]]:
         """
@@ -3330,6 +3355,8 @@ class OmniMoTModel(ImaginaireModel):
                 unpadded small Action towers and a single device. Defaults to False.
             reuse_small_action_metadata (bool): Reuse only the request-local compact
                 layout/masks/RoPE, preserving every UND forward and decoder arguments.
+            joint_euler_sigmas: Aligned vision/action sigma schedules. Enables joint
+                Euler with distinct timesteps for a single-device WAM deployment.
             upsample_task (str | None): Canonical V4.2 task resolved by the
                 inference caller. ``None`` disables native prompt upsampling.
                 Otherwise, the conditional captions in
@@ -3523,6 +3550,17 @@ class OmniMoTModel(ImaginaireModel):
             _dp_shard_group = None
             _align_device = None
 
+        if joint_euler_sigmas is not None:
+            if sampler is not None or _dp_shard_group is not None or velocity_postprocess is not None:
+                raise ValueError("Joint Euler requires its own sampler on an unsharded model")
+            if (
+                not has_noisy_actions
+                or self.config.sound_gen
+                or gen_data_clean.num_vision_items_per_sample is not None
+                or not all(plan.has_vision and plan.has_action for plan in sequence_plans)
+            ):
+                raise ValueError("Joint Euler requires one video and noisy actions per sample")
+
         reuse_text_kv = self._can_reuse_inference_text_kv(
             sequence_plans,
             gen_data_clean,
@@ -3579,7 +3617,9 @@ class OmniMoTModel(ImaginaireModel):
                 if guidance != 1.0 or velocity_postprocess_builder is not None:
                     uncond_text_kv_cache = self._make_inference_text_kv_cache(target_net)
 
-            def velocity_fn(noise_x: list[torch.Tensor], timestep: torch.Tensor) -> list[torch.Tensor]:
+            def velocity_fn(
+                noise_x: list[torch.Tensor], timestep: torch.Tensor, action_timestep: torch.Tensor | None = None
+            ) -> list[torch.Tensor]:
                 # len(noise_x) == B, noise_x[i] is shape (D)
                 # timestep is shape (B, 1)
                 torch.compiler.cudagraph_mark_step_begin()
@@ -3608,7 +3648,7 @@ class OmniMoTModel(ImaginaireModel):
                     )
                     if small_action_memories is not None:
                         memory = small_action_memories[0 if tokens is cond_tokens else 1]
-                    return self._get_velocity(
+                    velocity_args = dict(
                         net=net,
                         noise_x=noise_x,
                         timestep=timestep,
@@ -3619,7 +3659,14 @@ class OmniMoTModel(ImaginaireModel):
                         packed_sequence_template=packed_sequence_template,
                         memory=memory,
                         has_noisy_actions=has_noisy_actions,
+                        action_timestep=action_timestep,
                     )
+                    calibration = getattr(self, "_activation_calibration", None)
+                    if calibration is None:
+                        return self._get_velocity(**velocity_args)
+                    branch = "conditional" if tokens is cond_tokens else "unconditional"
+                    with calibration.observe_step(branch, num_steps):
+                        return self._get_velocity(**velocity_args)
 
                 needs_text_cfg = guidance != 1.0
                 if needs_text_cfg and guidance_interval is not None:
@@ -3690,9 +3737,12 @@ class OmniMoTModel(ImaginaireModel):
                 return v_pred
 
             # Run sampler for all samples at once.
-            sampler = sampler or self.sampler
+            if joint_euler_sigmas is None:
+                sampler = sampler or self.sampler
             scheduler_type = self.config.rectified_flow_inference_config.scheduler_type
-            if isinstance(sampler, FixedStepSampler):
+            if joint_euler_sigmas is not None:
+                num_steps = len(joint_euler_sigmas[0]) - 1
+            elif isinstance(sampler, FixedStepSampler):
                 num_steps = len(sampler.t_list) - 1
                 shift = 0.0
 
@@ -3709,7 +3759,9 @@ class OmniMoTModel(ImaginaireModel):
                 _max_num_steps = num_steps
             _extra_num_steps = _max_num_steps - num_steps
 
-            if isinstance(sampler, FixedStepSampler):
+            if joint_euler_sigmas is not None:
+                log.info(f"Using sampler: Joint Euler (sigmas={joint_euler_sigmas})")
+            elif isinstance(sampler, FixedStepSampler):
                 log.info(f"Using sampler: FixedStep (t_list={sampler.t_list}, sample_type={sampler.sample_type})")
             elif scheduler_type == "unipc":
                 log.info(f"Using sampler: UniPC (shift={shift}, num_steps={num_steps})")
@@ -3723,7 +3775,18 @@ class OmniMoTModel(ImaginaireModel):
                     "condition_mask": condition_mask,
                 }
 
-            if isinstance(sampler, FixedStepSampler) or scheduler_type == "unipc":
+            if joint_euler_sigmas is not None:
+                assert gen_data_clean.x0_tokens_vision is not None
+                latents = sample_joint_euler(
+                    velocity_fn,
+                    initial_noise,
+                    [vision.numel() for vision in gen_data_clean.x0_tokens_vision],
+                    condition_reference,
+                    condition_mask,
+                    joint_euler_sigmas,
+                    self.config.rectified_flow_inference_config.num_train_timesteps,
+                )
+            elif isinstance(sampler, FixedStepSampler) or scheduler_type == "unipc":
                 latents = sampler(
                     velocity_fn,
                     initial_noise,

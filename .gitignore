@@ -9,3 +9,5 @@ checkpoints/
 dist/
 *.env
 credentials/
+
+/docs/debug/

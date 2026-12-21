@@ -26,6 +26,8 @@ from cosmos_framework.inference.action_serving import (
 )
 from cosmos_framework.inference.common.args import SampleOutput, SampleOutputs
 from cosmos_framework.inference.robocasa_geometry import STATE_KEY, state128
+from cosmos_framework.inference.robocasa_sampling import DMD2_GUIDANCE, DMD2_STEP_COUNTS
+from cosmos_framework.model.generator.diffusion.samplers.joint_euler import joint_euler_schedule
 from cosmos_framework.utils import misc
 from cosmos_framework.utils.device import accelerator_device
 
@@ -192,6 +194,11 @@ class RoboCasaService(DistributedActionService):
             misc.set_torch_compile_options(recompile_limit=256, use_duck_shape=False)
 
     def prepare(self, request, output_dir):
+        mode = self.info.get("sampling_mode")
+        if mode in DMD2_STEP_COUNTS and (
+            request.num_steps != max(DMD2_STEP_COUNTS[mode]) or request.guidance != DMD2_GUIDANCE
+        ):
+            raise ValueError(f"{mode} requires num_steps={max(DMD2_STEP_COUNTS[mode])} and guidance={DMD2_GUIDANCE}")
         return prepare_request(request, self.spec, self.model.config, output_dir, self.video_key)
 
     def execute(self, request, batch):
@@ -203,6 +210,29 @@ class RoboCasaService(DistributedActionService):
         for key in ("reuse_small_action_und", "reuse_small_action_metadata"):
             if self.info.get(key):
                 sampling[key] = True
+        sampling_receipt = None
+        mode = self.info.get("sampling_mode")
+        if mode in DMD2_STEP_COUNTS:
+            video_steps, action_steps = DMD2_STEP_COUNTS[mode]
+            action_shift = self.model.config.rectified_flow_training_config.shift_action
+            if action_shift is None:
+                raise ValueError("RoboCasa DMD2 requires the checkpoint's action shift")
+            video_sigmas, action_sigmas = joint_euler_schedule(
+                video_steps, action_steps, video_shift=request.shift, action_shift=action_shift
+            )
+            sampling["joint_euler_sigmas"] = (video_sigmas, action_sigmas)
+            sampling_receipt = {
+                "mode": mode,
+                "solver": "euler",
+                "video_steps": video_steps,
+                "action_steps": action_steps,
+                "video_shift": request.shift,
+                "action_shift": action_shift,
+                "video_sigmas": video_sigmas,
+                "action_sigmas": action_sigmas,
+                "guidance": request.guidance,
+                "network_forwards": len(video_sigmas) - 1,
+            }
         with torch.inference_mode():
             samples = self.model.generate_samples_from_batch(
                 batch,
@@ -254,6 +284,10 @@ class RoboCasaService(DistributedActionService):
             )
             files.append((directory / "vision.mp4").relative_to(Path(self.info["output_dir"])))
         content["elapsed_seconds"] = time.monotonic() - started
+        if sampling_receipt is not None:
+            content.update(sampling=sampling_receipt, checkpoint_sha256=self.info["checkpoint_sha256"])
+        if "policy_config_sha256" in self.info:
+            content["policy_config_sha256"] = self.info["policy_config_sha256"]
         result = SampleOutputs(
             args=request.sample_args,
             outputs=[SampleOutput(content={"action": physical.cpu().tolist(), "action128": content}, files=files)],

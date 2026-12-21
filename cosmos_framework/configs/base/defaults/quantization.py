@@ -9,7 +9,7 @@ import attrs
 class QuantizationConfig:
     """Configuration for low-precision quantization of model parameters.
 
-    Controls which quantization method is applied (mxfp8, nvfp4, fp8), and which
+    Controls which quantization method is applied (mxfp8, nvfp4, fp8, int8, w4a8), and which
     parameters are selected for quantization via include/exclude key filters.
     When ``method`` is None, quantization is disabled and all other fields are
     inert.
@@ -17,12 +17,16 @@ class QuantizationConfig:
     ``mxfp8`` and ``nvfp4`` use block-scaled MX / NVFP4 formats that require
     Blackwell (sm_100) tensor cores. ``fp8`` is plain e4m3 dynamic-activation +
     fp8-weight quantization that also runs on Hopper (sm_90) and Ada (sm_89).
+    ``int8`` uses symmetric per-row weights, dynamic per-token activations, and
+    integer GEMM with INT32 accumulation.
+    ``w4a8`` uses signed packed INT4 weights with 128-channel groups and dynamic
+    per-token INT8 activations.
     """
 
     # Quantization method for the model.
     method: str | None = attrs.field(
         default=None,
-        validator=attrs.validators.optional(attrs.validators.in_({"mxfp8", "nvfp4", "fp8"})),
+        validator=attrs.validators.optional(attrs.validators.in_({"mxfp8", "nvfp4", "fp8", "int8", "w4a8"})),
     )
 
     # Scaling granularity for the ``fp8`` method: ``per_row`` (rowwise scales,
@@ -33,6 +37,15 @@ class QuantizationConfig:
         default="per_row",
         validator=attrs.validators.in_({"per_row", "per_tensor"}),
     )
+
+    fp8_weight_dtype: str = attrs.field(default="e4m3", validator=attrs.validators.in_({"e4m3", "e5m2"}))
+    fp8_activation_dtype: str = attrs.field(default="e4m3", validator=attrs.validators.in_({"e4m3", "e5m2"}))
+
+    fp8_fast_accum: bool | None = None
+
+    smoothquant_statistics: str | None = None
+    smoothquant_alpha: float = 0.5
+    awq_scales: str | None = None
 
     # How to select parameters to select for the quantization. Each key is a
     # regular expression matched against a module's fully-qualified name with
@@ -59,3 +72,7 @@ class QuantizationConfig:
     # index by the loader, which knows the diffusers key mapping; passed through
     # the config so the meta-device swap in ``build_net`` needs no mapper.
     modelopt_fp8_target_fqns: list[str] = attrs.field(factory=list)
+
+    # Internal settings derived from an Innata packed checkpoint manifest.
+    packed_checkpoint_method: str | None = None
+    packed_checkpoint_modules: list[str] = attrs.field(factory=list)

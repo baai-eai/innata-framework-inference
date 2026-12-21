@@ -723,7 +723,7 @@ CompiledRegion = Literal["all", "language"]
 
 # Low-precision quantization method to apply to the model at load time.
 # Runtime quantization requires unsharded parameters (``dp_shard_size == 1``).
-QuantizationMethod = Literal["mxfp8", "nvfp4", "fp8"]
+QuantizationMethod = Literal["mxfp8", "nvfp4", "fp8", "int8", "w4a8"]
 
 
 class QuantizationArgs(ArgsBase):
@@ -732,19 +732,34 @@ class QuantizationArgs(ArgsBase):
     quantization_method: QuantizationMethod | None
     quantization_include_regex: list[str]
     quantization_exclude_regex: list[str]
+    quantization_fp8_granularity: Literal["per_row", "per_tensor"] = "per_row"
+    quantization_fp8_weight_dtype: Literal["e4m3", "e5m2"] = "e4m3"
+    quantization_fp8_activation_dtype: Literal["e4m3", "e5m2"] = "e4m3"
+    quantization_fp8_fast_accum: bool | None = None
+    quantization_smoothquant_statistics: str | None = None
+    quantization_smoothquant_alpha: float = 0.5
+    quantization_awq_scales: str | None = None
 
 
 class QuantizationOverrides(OverridesBase):
     quantization_method: QuantizationMethod | None = None
-    """Quantization method (``mxfp8`` / ``nvfp4`` / ``fp8``), or ``None`` to disable.
+    """Quantization method (``mxfp8`` / ``nvfp4`` / ``fp8`` / ``int8`` / ``w4a8``), or ``None`` to disable.
 
     Post-training quantization (PTQ) is applied in-place to the model at load
     time with FSDP sharding disabled. ``fp8`` uses per-row E4M3 weights and dynamic
-    activations on Hopper or newer; ``mxfp8`` / ``nvfp4`` require Blackwell.
+    activations on Hopper or newer, ``int8`` uses symmetric per-row weights and
+    dynamic per-token activations, and ``mxfp8`` / ``nvfp4`` require Blackwell.
     """
     quantization_include_regex: list[str] = ["language_model.model.layers"]
     """Regexes matched against module FQNs; a Linear is quantized only if it matches one (empty = all)."""
     quantization_exclude_regex: list[str] = pydantic.Field(default_factory=list)
+    quantization_fp8_granularity: Literal["per_row", "per_tensor"] = "per_row"
+    quantization_fp8_weight_dtype: Literal["e4m3", "e5m2"] = "e4m3"
+    quantization_fp8_activation_dtype: Literal["e4m3", "e5m2"] = "e4m3"
+    quantization_fp8_fast_accum: bool | None = None
+    quantization_smoothquant_statistics: str | None = None
+    quantization_smoothquant_alpha: float = 0.5
+    quantization_awq_scales: str | None = None
     """Regexes matched against module FQNs; a Linear is skipped if it matches any."""
 
     def build_quantization(self) -> QuantizationArgs:

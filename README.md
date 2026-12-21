@@ -15,7 +15,7 @@ Innata Framework builds on [NVIDIA Cosmos Framework](https://github.com/NVIDIA/c
 <img src="assets/innata-wam-film.jpg" alt="Innata-0 World Action Model with understanding, world modelling, and action towers" width="736">
 
 [Quick start](#quick-start) · [Release checkpoints](#release-checkpoint-inference) · [WAM inputs](#wam-inputs) ·
-[Action output](#action-output) · [Checkpoint compatibility](#checkpoint-compatibility) ·
+[Action output](#action-output) · [Quantized RoboCasa365](docs/quantization.md) · [Checkpoint compatibility](#checkpoint-compatibility) ·
 [Project layout](#project-layout) · [License](#license) ·
 [Contributors](CONTRIBUTORS.md)
 
@@ -69,8 +69,16 @@ for installation and copyable commands for all four models.
 | `Innata-0-WAM-RoboDojo` | [Weights](https://huggingface.co/BAAI/Innata-0-WAM-RoboDojo/tree/main) | `robodojo` | 16 × Joint14 |
 | `Innata-0-WAM-RoboCasa365` | [Weights](https://huggingface.co/BAAI/Innata-0-WAM-RoboCasa365/tree/main) | `robocasa` | 16 × Control12 |
 | `Innata-0-WAM-RoboCasa365-OriginalCmd` | [Weights](https://huggingface.co/BAAI/Innata-0-WAM-RoboCasa365-OriginalCmd) | [Single-case evaluation](https://github.com/baai-eai/innata-framework-inference/tree/5ae796582e27555ca7e7183c3e22038516c08e65/examples/robocasa33k) | 16 × Control12 |
+| `Innata-0-WAM-RoboCasa365-FP8-SmoothQuant` | [Weights](https://huggingface.co/BAAI/Innata-0-WAM-RoboCasa365-FP8-SmoothQuant) | [Serving guide](docs/quantization.md#load-a-packed-checkpoint) | 16 × Control12 |
+| `Innata-0-WAM-RoboCasa365-W4A8-SmoothQuant-AWQ` | [Weights](https://huggingface.co/BAAI/Innata-0-WAM-RoboCasa365-W4A8-SmoothQuant-AWQ) | [Serving guide](docs/quantization.md#load-a-packed-checkpoint) | 16 × Control12 |
 
 **OriginalCmd** was fine-tuned on Human300 using only the original task instructions, without task plans. The 33k EMA checkpoint achieved **63.04%** (1,576/2,500) in our RoboCasa365 evaluation with CFG 2 and shift 5 on all tasks.
+
+The **FP8 SmoothQuant** and **W4A8 SmoothQuant + AWQ** checkpoints use the 29k
+EMA RoboCasa365 weights. With one Euler denoising step for video and action
+and CFG 1, the recipes achieved **57.00%** (1,425/2,500) and **55.36%**
+(1,384/2,500) on Target50. See the [quantization guide](docs/quantization.md)
+for the evaluation protocol, H100 measurements and serving instructions.
 
 See the [evaluation guide](docs/release-evaluation.md) and the
 [WorldArena guide](docs/acwm-worldarena.md) for paper benchmarks.
