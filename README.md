@@ -75,10 +75,11 @@ for installation and copyable commands for all four models.
 **OriginalCmd** was fine-tuned on Human300 using only the original task instructions, without task plans. The 33k EMA checkpoint achieved **63.04%** (1,576/2,500) in our RoboCasa365 evaluation with CFG 2 and shift 5 on all tasks.
 
 The **FP8 SmoothQuant** and **W4A8 SmoothQuant + AWQ** checkpoints use the 29k
-EMA RoboCasa365 weights. With one Euler denoising step for video and action
-and CFG 1, the recipes achieved **57.00%** (1,425/2,500) and **55.36%**
-(1,384/2,500) on Target50. See the [quantization guide](docs/quantization.md)
-for the evaluation protocol, H100 measurements and serving instructions.
+EMA RoboCasa365 weights. The services that converted BF16 weights at startup
+achieved **57.00%** (1,425/2,500) and **55.36%** (1,384/2,500) on Target50
+with one joint Euler step and CFG 1. An H100 replay verified that the packed
+checkpoints reproduced the respective services' action outputs. See the
+[quantization guide](docs/quantization.md) for serving and evaluation commands.
 
 See the [evaluation guide](docs/release-evaluation.md) and the
 [WorldArena guide](docs/acwm-worldarena.md) for paper benchmarks.

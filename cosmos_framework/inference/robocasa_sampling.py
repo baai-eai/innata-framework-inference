@@ -20,6 +20,11 @@ DMD2_STEP_COUNTS = {
 SAMPLING_MODES = (RELEASE_SAMPLING, *DMD2_STEP_COUNTS)
 
 
+def policy_config_fingerprint(policy_config: dict) -> str:
+    """Hash the serialized inference settings used by the policy server."""
+    return hashlib.sha256(json.dumps(policy_config, sort_keys=True).encode()).hexdigest()
+
+
 def checkpoint_fingerprint(checkpoint: Path) -> str:
     """Hash the HF config, checkpoint index, and every indexed weight shard."""
     index = checkpoint / "model.safetensors.index.json"

@@ -18,6 +18,7 @@ from cosmos_framework.inference.robocasa_sampling import (
     DMD2_STEP_COUNTS,
     RELEASE_SAMPLING,
     SAMPLING_MODES,
+    policy_config_fingerprint,
 )
 
 CAMERAS = ["robot0_agentview_left", "robot0_eye_in_hand", "robot0_agentview_right"]
@@ -202,18 +203,32 @@ def policy_actions(
     return actions
 
 
-def run_episode(case, directory, environment, http, args, *, checkpoint_sha256=None, stopping=None):
-    import numpy as np
-    from robocasa_env_client.client import RemoteError
+def rollout_policy_identity(receipt):
+    """Compare stored fingerprints or reconstruct one from a complete policy configuration."""
+    policy_hash = receipt.get("policy_config_sha256")
+    policy = receipt.get("policy_config")
+    if policy is not None and type(receipt.get("cuda_graphs")) is bool:
+        policy = {**policy, "cuda_graphs": receipt["cuda_graphs"]}
+    if policy is not None and type(policy.get("cuda_graphs")) is bool and {"quantization", "compile"} <= policy.keys():
+        computed_hash = policy_config_fingerprint(policy)
+        if policy_hash is not None and computed_hash != policy_hash:
+            raise ValueError("Policy fingerprint disagrees with the recorded inference configuration")
+        return computed_hash
+    return policy_hash if policy_hash is not None else policy
 
+
+def run_episode(case, directory, environment, http, args, *, checkpoint_sha256=None, stopping=None):
     case_id = case["case_id"]
     suite = case["match"]["suite"]
     shift = 8.0 if args.protocol == "mixed-shift" and suite != "atomic_seen" else 5.0
     sampling_mode = getattr(args, "sampling_mode", RELEASE_SAMPLING)
-    policy_config = {
-        "quantization": args.model_info.get("quantization"),
-        "compile": args.model_info.get("compile"),
-    }
+    policy_config = {key: args.model_info.get(key) for key in ("quantization", "compile")}
+    policy_receipt = {"policy_config": policy_config}
+    if "cuda_graphs" in args.model_info:
+        policy_receipt["cuda_graphs"] = args.model_info["cuda_graphs"]
+    policy_config_sha256 = args.model_info.get("policy_config_sha256")
+    if policy_config_sha256 is not None:
+        policy_receipt["policy_config_sha256"] = policy_config_sha256
     summary_path = directory / "summary.json"
     if summary_path.is_file():
         summary = json.loads(summary_path.read_text())
@@ -221,16 +236,20 @@ def run_episode(case, directory, environment, http, args, *, checkpoint_sha256=N
             if (summary["case_id"], summary["checkpoint"], summary["shift"]) != (case_id, args.checkpoint, shift):
                 raise ValueError(f"{case_id}: an existing result uses another policy or protocol")
             if summary.get("sampling_mode", RELEASE_SAMPLING) != sampling_mode or (
-                sampling_mode in DMD2_STEP_COUNTS and summary.get("checkpoint_sha256") != checkpoint_sha256
+                summary.get("checkpoint_sha256") != checkpoint_sha256
             ):
                 raise ValueError(f"{case_id}: an existing result uses another sampling mode or checkpoint fingerprint")
-            previous = summary.get("policy_config")
-            quantization = policy_config["quantization"] or {}
-            if (previous is None and quantization.get("method") is not None) or (
-                previous is not None and previous != policy_config
+            if rollout_policy_identity(summary) != rollout_policy_identity(policy_receipt) or any(
+                key in summary and summary[key] != policy_receipt.get(key) for key in ("policy_config", "cuda_graphs")
             ):
-                raise ValueError(f"{case_id}: an existing result uses a different inference configuration")
+                raise ValueError(
+                    f"{case_id}: an existing result uses a different inference configuration; use a new output directory"
+                )
             return
+
+    import numpy as np
+    from robocasa_env_client.client import RemoteError
+
     request_id = uuid.uuid4().hex
     started = time.monotonic()
     model_seconds = 0.0
@@ -248,13 +267,11 @@ def run_episode(case, directory, environment, http, args, *, checkpoint_sha256=N
         "shift": shift,
         "checkpoint": args.checkpoint,
         "weight_variant": "ema",
-        "policy_config": policy_config,
+        "sampling_mode": sampling_mode,
+        **policy_receipt,
     }
-    if sampling_mode in DMD2_STEP_COUNTS:
-        summary.update(sampling_mode=sampling_mode, checkpoint_sha256=checkpoint_sha256)
-    policy_config_sha256 = args.model_info.get("policy_config_sha256")
-    if policy_config_sha256 is not None:
-        summary["policy_config_sha256"] = policy_config_sha256
+    if checkpoint_sha256 is not None:
+        summary["checkpoint_sha256"] = checkpoint_sha256
     if getattr(args, "renderer_gpu", None) is not None:
         summary.update(renderer_gpu=args.renderer_gpu, renderer_url=args.renderer_url)
     record_latency = getattr(args, "record_latency", False) or sampling_mode in DMD2_STEP_COUNTS

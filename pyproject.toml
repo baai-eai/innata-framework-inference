@@ -90,6 +90,10 @@ dev = [
   "ruff==0.12.7",
   "uv",
 ]
+serving = [
+  "fastapi",
+  "uvicorn",
+]
 cu130 = [
   "flash-attn-3-nv==1.0.3+cu130.torch210; platform_machine == 'x86_64'",
   "flash-attn==2.7.4.post1+cu130.torch210; platform_machine == 'x86_64'",
