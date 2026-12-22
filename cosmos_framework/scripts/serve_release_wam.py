@@ -15,6 +15,7 @@ from cosmos_framework.inference.robocasa_sampling import (
     RELEASE_SAMPLING,
     SAMPLING_MODES,
     checkpoint_fingerprint,
+    policy_config_fingerprint,
 )
 
 
@@ -124,6 +125,10 @@ def main():
     smoothquant_statistics = (
         args.smoothquant_statistics.resolve(strict=True) if args.smoothquant_statistics is not None else None
     )
+    smoothquant_statistics_sha256 = None
+    if smoothquant_statistics is not None:
+        with smoothquant_statistics.open("rb") as statistics:
+            smoothquant_statistics_sha256 = hashlib.file_digest(statistics, "sha256").hexdigest()
     awq_scales = args.awq_scales.resolve(strict=True) if args.awq_scales is not None else None
     checkpoint_sha256 = (
         checkpoint_fingerprint(checkpoint) if args.sampling_mode in DMD2_STEP_COUNTS or awq_scales is not None else None
@@ -139,9 +144,9 @@ def main():
             parser.error("--awq-scales was calibrated with a different sampling mode")
         if awq_metadata.get("method") == "awq-w4a8-input-scaling":
             expected_sha = awq_metadata.get("smoothquant_statistics_sha256")
-            current_sha = hashlib.sha256(smoothquant_statistics.read_bytes()).hexdigest() if smoothquant_statistics else None
-            if expected_sha != current_sha or (
-                current_sha is not None and awq_metadata.get("smoothquant_alpha") != args.smoothquant_alpha
+            if expected_sha != smoothquant_statistics_sha256 or (
+                smoothquant_statistics_sha256 is not None
+                and awq_metadata.get("smoothquant_alpha") != args.smoothquant_alpha
             ):
                 parser.error("--awq-scales was calibrated with different SmoothQuant settings")
     import torch
@@ -215,6 +220,8 @@ def main():
         },
         "reuse_small_action_metadata": True,
     }
+    if smoothquant_statistics_sha256 is not None:
+        info["quantization"]["smoothquant_statistics_sha256"] = smoothquant_statistics_sha256
     if setup.quantization_method in ("int8", "w4a8"):
         info["quantization"].update(
             granularity="per_row",
@@ -361,7 +368,7 @@ def main():
             service = service_class(pipe, None, info)
         info["quantization"]["matched_modules"] = list(getattr(service.model, "_quantized_module_names", ()))
         policy_config = {key: info[key] for key in ("quantization", "compile", "cuda_graphs")}
-        info["policy_config_sha256"] = hashlib.sha256(json.dumps(policy_config, sort_keys=True).encode()).hexdigest()
+        info["policy_config_sha256"] = policy_config_fingerprint(policy_config)
         info["cuda_memory_after_load_bytes"] = torch.cuda.memory_allocated()
         misc.set_torch_compile_options(recompile_limit=256, use_duck_shape=False)
         app = create_app(service, profile_on_main_thread=args.profile_request is not None)

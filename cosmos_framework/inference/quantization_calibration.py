@@ -1,8 +1,8 @@
 """Collect activation statistics for SmoothQuant and AWQ."""
 
+import json
 from collections import Counter
 from contextlib import contextmanager
-import json
 from pathlib import Path
 from random import Random
 

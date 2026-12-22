@@ -60,10 +60,13 @@ differences. Use `--extended` with corresponding extended results.
 
 Run one model service per GPU. The offline HF exports contain the EMA
 weights. The HTTP service reuses the repository's WAM input contracts
-and compiled language path. Use a local copy of `Wan2.2_VAE.pth`.
+and compiled language path. From the repository root, install the CUDA
+and HTTP serving dependencies. Use a local copy of `Wan2.2_VAE.pth`.
 
 ```bash
-CUDA_VISIBLE_DEVICES="$GPU" python -m cosmos_framework.scripts.serve_release_wam \
+uv sync --no-dev --group cu130 --group serving
+
+CUDA_VISIBLE_DEVICES="$GPU" uv run --no-sync python -m cosmos_framework.scripts.serve_release_wam \
   --checkpoint-path "$WAM_HF" --vae-path "$WAN_VAE" \
   --output-dir "$RUN/service" --port "$WAM_PORT"
 ```
@@ -137,13 +140,13 @@ both Composite groups. `uniform-shift5` evaluates every group at
 shift 5.
 
 ```bash
-python -m cosmos_framework.scripts.eval_robocasa \
+uv run --no-sync python -m cosmos_framework.scripts.eval_robocasa \
   --cases "$CASA_CASES" --checkpoint "$WAM_HF" \
   --env-url "$CASA_ENV_URL" --token-file "$CASA_ENV_TOKEN_FILE" \
   --sdk-zip "$CASA_ENV_SDK" --model-url "$WAM_URL" \
   --protocol mixed-shift --output-dir "$RUN/episodes"
 
-python -m cosmos_framework.scripts.score_robocasa \
+uv run --no-sync python -m cosmos_framework.scripts.score_robocasa \
   --cases "$CASA_CASES" --results "$RUN/episodes" \
   --checkpoint "$WAM_HF" --protocol mixed-shift \
   --output "$RUN/robocasa-scores.json"
@@ -154,3 +157,7 @@ For a simulator qualification run, add a known `--case` and
 full 2,500 cases, use one `--shard-index` per independent client with the
 same `--num-shards`. Failed or partial episodes must be completed before
 the complete-set scorer accepts the result.
+
+For the single-step quantized policies, follow the
+[Target50 closed-loop commands](quantization.md#run-the-target50-closed-loop-evaluation),
+which select `--sampling-mode dmd2-euler-1v1a` for rollout and scoring.

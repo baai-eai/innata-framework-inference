@@ -23,10 +23,12 @@ and applies FP32 per-group scales. The FP8 recipe uses TorchAO.
 
 The measurements below used NVIDIA H100 80 GB GPUs, PyTorch 2.10.0 with
 CUDA 13 and TorchAO 0.16.0 for FP8. From the inference repository root,
-install the CUDA environment and the TorchAO build for FP8 if needed.
+install the CUDA and HTTP serving dependencies. Install TorchAO for FP8.
 
 ```bash
-uv sync --no-dev --group cu130
+uv sync --no-dev --group cu130 --group serving
+
+# FP8 only
 uv pip install --python .venv/bin/python --no-deps \
   --index-url https://download.pytorch.org/whl/cu130 'torchao==0.16.0+cu130'
 ```
@@ -135,9 +137,35 @@ PY
 ```
 
 The response contains the native action chunk at `outputs[0].content.action`.
-For full closed-loop evaluation, use the frozen cases, the matching
-environment SDK and the same sampling mode in the rollout client.
-[RoboCasa365 evaluation guide](release-evaluation.md#robocasa365)
+
+## Run the Target50 closed-loop evaluation
+
+Use the frozen Target50 cases and the matching simulator environment SDK.
+Set `CASA_CASES` to the case manifest, `CASA_ENV_URL` to the environment
+service URL, `CASA_ENV_TOKEN_FILE` to its token file and `CASA_ENV_SDK` to
+the SDK ZIP. See the [RoboCasa365 evaluation guide](release-evaluation.md#robocasa365).
+
+The example targets the packed FP8 service on port 8000. Set `WAM_HF` to
+the absolute `checkpoint_path` reported by the service's `/info` endpoint.
+For startup conversion, this is the BF16 directory. Use a separate `RUN`
+directory for each checkpoint and runtime configuration.
+
+```bash
+WAM_URL=http://127.0.0.1:8000
+WAM_HF="$(realpath checkpoints/Innata-0-WAM-RoboCasa365-FP8-SmoothQuant)"
+RUN=outputs/robocasa-target50-fp8-packed
+
+uv run --no-sync python -m cosmos_framework.scripts.eval_robocasa \
+  --cases "$CASA_CASES" --checkpoint "$WAM_HF" \
+  --env-url "$CASA_ENV_URL" --token-file "$CASA_ENV_TOKEN_FILE" \
+  --sdk-zip "$CASA_ENV_SDK" --model-url "$WAM_URL" \
+  --protocol mixed-shift --sampling-mode dmd2-euler-1v1a --output-dir "$RUN/episodes"
+
+uv run --no-sync python -m cosmos_framework.scripts.score_robocasa \
+  --cases "$CASA_CASES" --results "$RUN/episodes" \
+  --checkpoint "$WAM_HF" --protocol mixed-shift --sampling-mode dmd2-euler-1v1a \
+  --output "$RUN/robocasa-scores.json"
+```
 
 ## Target50 closed-loop results
 
