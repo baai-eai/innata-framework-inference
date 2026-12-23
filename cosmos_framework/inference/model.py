@@ -726,6 +726,7 @@ class Cosmos3OmniModel(transformers.PreTrainedModel):
                 raise ValueError("Innata packed checkpoints contain the action tower weights")
             config.quantization["packed_checkpoint_method"] = packed.method
             config.quantization["packed_checkpoint_modules"] = list(packed.modules)
+            config.quantization["packed_checkpoint_smoothquant"] = packed.smoothquant_alpha is not None
 
         # ModelOpt FP8 checkpoints ship already-quantized E4M3 weights plus static
         # scales. The target linears are swapped to FP8 modules on the meta device
