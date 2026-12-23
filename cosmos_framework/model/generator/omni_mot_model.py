@@ -445,7 +445,12 @@ class OmniMoTModel(ImaginaireModel):
             # Cast ordinary parameters before installing packed weights and FP32 scales.
             # Otherwise a later `.to(dtype=...)` would convert those buffers to BF16.
             net = net.to(dtype=dtype)
-            prepare_packed_linears(net, packed_method, self.config.quantization.packed_checkpoint_modules)
+            prepare_packed_linears(
+                net,
+                packed_method,
+                self.config.quantization.packed_checkpoint_modules,
+                smoothquant=self.config.quantization.packed_checkpoint_smoothquant,
+            )
 
         if getattr(self, "_enable_fp8_training", False) and self.config.fp8_training.enabled:
             from cosmos_framework.model.generator.fp8_training import convert_fp8_training

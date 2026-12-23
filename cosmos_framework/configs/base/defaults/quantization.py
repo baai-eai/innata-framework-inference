@@ -76,3 +76,4 @@ class QuantizationConfig:
     # Internal settings derived from an Innata packed checkpoint manifest.
     packed_checkpoint_method: str | None = None
     packed_checkpoint_modules: list[str] = attrs.field(factory=list)
+    packed_checkpoint_smoothquant: bool = True

@@ -93,7 +93,7 @@ def main():
 
     init_script(env={"COSMOS_TRAINING": "0", "COSMOS_INTERNAL": "0"})
 
-    from cosmos_framework.utils.generator.quantized_checkpoint import PACKED_SMOOTHQUANT_ALPHA, read_packed_quantization
+    from cosmos_framework.utils.generator.quantized_checkpoint import read_packed_quantization
 
     try:
         packed = read_packed_quantization(checkpoint)
@@ -248,7 +248,7 @@ def main():
             recipe=packed.recipe,
             prepacked=True,
             source_checkpoint_sha256=packed.source_checkpoint_sha256,
-            smoothquant_alpha=PACKED_SMOOTHQUANT_ALPHA,
+            smoothquant_alpha=packed.smoothquant_alpha,
             smoothquant_statistics_sha256=packed.smoothquant_statistics_sha256,
             awq_scales_sha256=packed.awq_scales_sha256,
         )

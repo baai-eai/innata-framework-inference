@@ -57,8 +57,8 @@ _MODEL_FILES = (
 
 
 def _pack_linear(
-    weight: torch.Tensor, activation_amax: list[float], awq_scales: list[float] | None, method: str
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    weight: torch.Tensor, activation_amax: list[float] | None, awq_scales: list[float] | None, method: str
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
     if weight.ndim != 2 or weight.dtype != torch.bfloat16:
         raise ValueError(f"Expected a BF16 Linear weight, got {weight.dtype} with shape {tuple(weight.shape)}")
 
@@ -66,15 +66,17 @@ def _pack_linear(
     linear = nn.Linear(in_features, out_features, bias=False, device="meta", dtype=weight.dtype)
     linear.weight = nn.Parameter(weight.clone(), requires_grad=False)
     holder = nn.Sequential(linear)
-    input_scale = _smoothquant_scales(holder, ["0"], {"0": activation_amax}, PACKED_SMOOTHQUANT_ALPHA)["0"]
-    if awq_scales is not None:
-        awq = torch.as_tensor(awq_scales, dtype=torch.float32, device=weight.device)
-        if awq.shape != input_scale.shape or not awq.isfinite().all() or (awq <= 0).any():
-            raise ValueError("Invalid AWQ input scales")
-        input_scale = input_scale * awq
-        if not input_scale.isfinite().all() or (input_scale <= 0).any():
-            raise ValueError("Invalid combined SmoothQuant and AWQ input scales")
-    _scale_linear_inputs_inplace(holder, {"0": input_scale})
+    input_scale = None
+    if activation_amax is not None:
+        input_scale = _smoothquant_scales(holder, ["0"], {"0": activation_amax}, PACKED_SMOOTHQUANT_ALPHA)["0"]
+        if awq_scales is not None:
+            awq = torch.as_tensor(awq_scales, dtype=torch.float32, device=weight.device)
+            if awq.shape != input_scale.shape or not awq.isfinite().all() or (awq <= 0).any():
+                raise ValueError("Invalid AWQ input scales")
+            input_scale = input_scale * awq
+            if not input_scale.isfinite().all() or (input_scale <= 0).any():
+                raise ValueError("Invalid combined SmoothQuant and AWQ input scales")
+        _scale_linear_inputs_inplace(holder, {"0": input_scale})
 
     if method == "w4a8":
         packed = _Int4Linear(linear)
@@ -128,13 +130,14 @@ def _export_shard(
             if fqn is not None:
                 try:
                     tensor, weight_scale, input_scale = _pack_linear(
-                        tensor.to(device), activation_amax[fqn], awq_scales.get(fqn), method
+                        tensor.to(device), activation_amax.get(fqn), awq_scales.get(fqn), method
                     )
                 except ValueError as error:
                     raise ValueError(f"{key}: {error}") from error
                 tensor = tensor.cpu()
                 tensors[f"{_PREFIX}{fqn}.weight_scale"] = weight_scale.cpu()
-                tensors[f"{_PREFIX}{fqn}._smoothquant_scale"] = input_scale.cpu()
+                if input_scale is not None:
+                    tensors[f"{_PREFIX}{fqn}._smoothquant_scale"] = input_scale.cpu()
             tensors[key] = tensor
         save_file(tensors, destination, metadata=shard.metadata())
     total_size = sum(tensor.nbytes for tensor in tensors.values())
@@ -145,17 +148,19 @@ def export(
     checkpoint: Path,
     destination: Path,
     recipe: str,
-    smoothquant_statistics: Path,
-    awq_scales_path: Path | None,
+    smoothquant_statistics: Path | None = None,
+    awq_scales_path: Path | None = None,
     device: str = "cpu",
 ) -> None:
     checkpoint = checkpoint.resolve(strict=True)
     destination = destination.resolve()
     if destination.exists():
         raise FileExistsError(f"Output directory already exists: {destination}")
+    method = PACKED_RECIPES[recipe]
+    if (smoothquant_statistics is not None) != (recipe != "fp8-rtn"):
+        raise ValueError("Provide --smoothquant-statistics for fp8-sq and w4a8-sq-awq only")
     if (awq_scales_path is not None) != (recipe == "w4a8-sq-awq"):
         raise ValueError("Provide --awq-scales for w4a8-sq-awq only")
-    method = PACKED_RECIPES[recipe]
     packing_device = torch.device(device)
     if packing_device.type == "cuda" and not torch.cuda.is_available():
         raise ValueError("CUDA weight packing requires a visible CUDA device")
@@ -174,12 +179,16 @@ def export(
     if len(modules) != 324:
         raise ValueError(f"Expected 324 RoboCasa FFN weights, found {len(modules)}")
 
-    sq_bytes = smoothquant_statistics.read_bytes()
-    sq_digest = hashlib.sha256(sq_bytes).hexdigest()
-    activation_amax = json.loads(sq_bytes)["activation_amax"]
     expected_modules = set(modules.values())
-    if set(activation_amax) != expected_modules:
-        raise ValueError("SmoothQuant statistics must cover exactly the 324 target FFN modules")
+    sq_bytes = None
+    sq_digest = None
+    activation_amax = {}
+    if smoothquant_statistics is not None:
+        sq_bytes = smoothquant_statistics.read_bytes()
+        sq_digest = hashlib.sha256(sq_bytes).hexdigest()
+        activation_amax = json.loads(sq_bytes)["activation_amax"]
+        if set(activation_amax) != expected_modules:
+            raise ValueError("SmoothQuant statistics must cover exactly the 324 target FFN modules")
 
     awq_bytes = None
     awq_digest = None
@@ -209,11 +218,12 @@ def export(
         out = Path(temp)
         for name in _MODEL_FILES:
             shutil.copyfile(checkpoint / name, out / name)
-        calibration = out / "calibration"
-        calibration.mkdir()
-        (calibration / _SQ_FILE).write_bytes(sq_bytes)
-        if awq_bytes is not None:
-            (calibration / _AWQ_FILE).write_bytes(awq_bytes)
+        if sq_bytes is not None:
+            calibration = out / "calibration"
+            calibration.mkdir()
+            (calibration / _SQ_FILE).write_bytes(sq_bytes)
+            if awq_bytes is not None:
+                (calibration / _AWQ_FILE).write_bytes(awq_bytes)
 
         weight_map = {}
         total_size = 0
@@ -242,7 +252,7 @@ def export(
             "sampling_mode": PACKED_SAMPLING_MODE,
             "source_checkpoint_sha256": _BASE_SHA256,
             "modules": sorted(expected_modules),
-            "smoothquant_alpha": PACKED_SMOOTHQUANT_ALPHA,
+            "smoothquant_alpha": PACKED_SMOOTHQUANT_ALPHA if sq_digest is not None else None,
             "packing_device": packing_device.type,
             "calibration": {
                 "smoothquant_statistics_sha256": sq_digest,
@@ -261,7 +271,7 @@ def main() -> None:
     parser.add_argument("--checkpoint-path", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--recipe", choices=tuple(PACKED_RECIPES), required=True)
-    parser.add_argument("--smoothquant-statistics", type=Path, required=True)
+    parser.add_argument("--smoothquant-statistics", type=Path, help="Activation statistics for the calibrated recipes")
     parser.add_argument("--awq-scales", type=Path)
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu", help="Device used to pack Linear weights")
     args = parser.parse_args()
