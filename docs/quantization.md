@@ -9,7 +9,7 @@ and predict 16 native Control12 actions at 20 Hz. [Base checkpoint](https://hugg
 
 | Checkpoint | Feed-forward linear quantization | Packed tensor payload |
 | --- | --- | ---: |
-| [FP8 RTN](https://huggingface.co/BAAI/Innata-0-WAM-RoboCasa365-FP8-SmoothQuant/tree/fp8-rtn) | E4M3 weights and activations, per-output-row weight scales, dynamic per-token activation scales and fast accumulation | 19.53 GiB |
+| [FP8 RTN](https://huggingface.co/BAAI/Innata-0-WAM-RoboCasa365-FP8-RTN) | E4M3 weights and activations, per-output-row weight scales, dynamic per-token activation scales and fast accumulation | 19.53 GiB |
 | [W4A8 SmoothQuant + AWQ](https://huggingface.co/BAAI/Innata-0-WAM-RoboCasa365-W4A8-SmoothQuant-AWQ) | Packed INT4 weights in groups of 128 along the input dimension, dynamic per-token INT8 activations, INT32 accumulation within each group | 14.55 GiB |
 
 The recipes cover 324 feed-forward linear layers across the Understanding,
@@ -47,14 +47,12 @@ export WAN_VAE="$PWD/checkpoints/wan22/Wan2.2_VAE.pth"
 
 Choose one checkpoint to download and serve.
 
-The FP8 RTN release uses the original FP8 repository ID on the Hub. The
-`fp8-rtn` revision identifies the RTN package. The earlier calibrated
-package is available under the [fp8-smoothquant revision](https://huggingface.co/BAAI/Innata-0-WAM-RoboCasa365-FP8-SmoothQuant/tree/fp8-smoothquant).
+The FP8 RTN package is available on the new model repository’s `main` branch.
 
 ```bash
 # FP8 RTN
-MODEL=BAAI/Innata-0-WAM-RoboCasa365-FP8-SmoothQuant
-REVISION=fp8-rtn
+MODEL=BAAI/Innata-0-WAM-RoboCasa365-FP8-RTN
+REVISION=main
 PACKED_CHECKPOINT=checkpoints/Innata-0-WAM-RoboCasa365-FP8-RTN
 # Or W4A8 SmoothQuant + AWQ
 # MODEL=BAAI/Innata-0-WAM-RoboCasa365-W4A8-SmoothQuant-AWQ
